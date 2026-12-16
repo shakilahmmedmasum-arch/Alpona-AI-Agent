@@ -37,8 +37,9 @@ export function ProductImage({
     );
   }
 
+  const canRetry = src.startsWith('/api/media/') || src.startsWith('https://');
   const effectiveSrc =
-    retryCount > 0 && src.startsWith('/api/media/')
+    retryCount > 0 && canRetry
       ? `${src}${src.includes('?') ? '&' : '?'}r=${retryCount}`
       : src;
 
@@ -50,7 +51,7 @@ export function ProductImage({
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => {
-        if (retryCount < 2 && src.startsWith('/api/media/')) {
+        if (retryCount < 2 && canRetry) {
           setTimeout(() => setRetryCount((c) => c + 1), 900);
         } else {
           setFailed(true);

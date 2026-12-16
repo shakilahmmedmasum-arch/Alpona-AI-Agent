@@ -1,3 +1,5 @@
+import { getFreshSupabaseAccessToken, getSupabaseClient } from './supabase';
+
 // Session token is held strictly in JS memory (never localStorage/sessionStorage)
 let memoryAuthToken: string | null = null;
 
@@ -64,8 +66,24 @@ export async function apiFetch<T>(
   _retried = false
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
-  if (memoryAuthToken) {
-    headers.set('Authorization', `Bearer ${memoryAuthToken}`);
+
+  let activeToken = memoryAuthToken;
+  const isLocalHmacToken = Boolean(activeToken && activeToken.split('.').length === 2);
+  if (
+    !isLocalHmacToken &&
+    !path.startsWith('/api/auth/login') &&
+    !path.startsWith('/api/auth/setup') &&
+    !path.startsWith('/api/auth/status')
+  ) {
+    const sbToken = await getFreshSupabaseAccessToken().catch(() => null);
+    if (sbToken) {
+      activeToken = sbToken;
+      memoryAuthToken = sbToken;
+    }
+  }
+
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -77,6 +95,17 @@ export async function apiFetch<T>(
   });
 
   if (res.status === 401 && !_retried && !path.startsWith('/api/auth/')) {
+    if (!isLocalHmacToken) {
+      const sbClient = getSupabaseClient();
+      if (sbClient) {
+        const refreshed = await sbClient.auth.refreshSession().catch(() => null);
+        const nextToken = refreshed?.data.session?.access_token;
+        if (nextToken) {
+          setAuthToken(nextToken);
+          return apiFetch<T>(path, options, true);
+        }
+      }
+    }
     const recovered = await tryRecoverSessionOnce();
     if (recovered) {
       return apiFetch<T>(path, options, true);

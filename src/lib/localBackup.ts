@@ -54,10 +54,25 @@ function openBackupDb(): Promise<IDBDatabase | null> {
   return cachedDbPromise;
 }
 
+function isManageableMediaUrl(url: string): boolean {
+  if (!url) return false;
+  return (
+    url.startsWith('/api/media/') ||
+    (url.startsWith('https://') && url.includes('/storage/v1/object/'))
+  );
+}
+
+function extractBackupFilename(url: string): string | null {
+  if (!url) return null;
+  const clean = url.split('?')[0];
+  const last = clean.split('/').pop() || '';
+  return /^[a-zA-Z0-9_.-]+$/.test(last) ? last : null;
+}
+
 export async function cacheMediaBlobsBatch(
   entries: { url: string; blob: Blob }[]
 ): Promise<void> {
-  const valid = entries.filter((e) => e.url.startsWith('/api/media/') && e.blob);
+  const valid = entries.filter((e) => isManageableMediaUrl(e.url) && e.blob);
   if (valid.length === 0) return;
   const db = await openBackupDb();
   if (!db) return;
@@ -147,9 +162,9 @@ async function ensureProductMediaCached(products: Product[]): Promise<void> {
   const urls = new Set<string>();
   for (const prod of products) {
     for (const img of prod.images) {
-      if (img.url.startsWith('/api/media/')) urls.add(img.url);
+      if (isManageableMediaUrl(img.url)) urls.add(img.url);
     }
-    if (prod.videoUrl && prod.videoUrl.startsWith('/api/media/')) {
+    if (prod.videoUrl && isManageableMediaUrl(prod.videoUrl)) {
       urls.add(prod.videoUrl);
     }
   }
@@ -175,10 +190,10 @@ async function restoreMediaFilesFromCache(filenamesOrUrls: string[]): Promise<vo
 
   const filesToRestore: File[] = [];
   for (const item of filenamesOrUrls) {
-    const cleanFilename = item.replace(/^\/api\/media\//, '').split('?')[0];
+    const cleanFilename = extractBackupFilename(item);
     if (!cleanFilename) continue;
-    const url = `/api/media/${cleanFilename}`;
-    const cached = await getCachedMediaBlob(url);
+    const directCached = item.startsWith('http') ? await getCachedMediaBlob(item) : null;
+    const cached = directCached || (await getCachedMediaBlob(`/api/media/${cleanFilename}`));
     if (cached && cached.blob) {
       filesToRestore.push(
         new File([cached.blob], cleanFilename, {
@@ -258,27 +273,26 @@ export async function checkAndRecoverWorkspaceOnBoot(): Promise<{
 
     const localRevision = localSnapshot?.revision || 0;
     const serverRevision = status.revision || 0;
+    const localUpdatedMs = Date.parse(localSnapshot?.updatedAt || '') || 0;
+    const serverUpdatedMs = Date.parse(serverSnapRes.snapshot.updatedAt || '') || 0;
     const localHasCatalog = Boolean(
       localSnapshot &&
         localSnapshot.customizedByUser &&
         (localSnapshot.products.length > 0 || serverSnapRes.snapshot.products.length === 0)
     );
-    const localNewerByTime =
-      localHasCatalog &&
-      (localSnapshot?.products.length || 0) > serverSnapRes.snapshot.products.length &&
-      Date.parse(localSnapshot?.updatedAt || '') > Date.parse(serverSnapRes.snapshot.updatedAt || '');
 
     if (
       localHasCatalog &&
       localSnapshot &&
-      (!status.customizedByUser || localRevision > serverRevision || localNewerByTime)
+      (!status.customizedByUser ||
+        (localRevision > serverRevision && localUpdatedMs > serverUpdatedMs))
     ) {
       const mediaUrls = new Set<string>();
       for (const prod of localSnapshot.products) {
         for (const img of prod.images) {
-          if (img.url.startsWith('/api/media/')) mediaUrls.add(img.url);
+          if (isManageableMediaUrl(img.url)) mediaUrls.add(img.url);
         }
-        if (prod.videoUrl && prod.videoUrl.startsWith('/api/media/')) {
+        if (prod.videoUrl && isManageableMediaUrl(prod.videoUrl)) {
           mediaUrls.add(prod.videoUrl);
         }
       }
@@ -355,9 +369,9 @@ export async function exportFullBackupPackage(): Promise<FullExportPackage> {
   const mediaUrls = new Set<string>();
   for (const prod of snapshot.products) {
     for (const img of prod.images) {
-      if (img.url.startsWith('/api/media/')) mediaUrls.add(img.url);
+      if (isManageableMediaUrl(img.url)) mediaUrls.add(img.url);
     }
-    if (prod.videoUrl && prod.videoUrl.startsWith('/api/media/')) {
+    if (prod.videoUrl && isManageableMediaUrl(prod.videoUrl)) {
       mediaUrls.add(prod.videoUrl);
     }
   }
@@ -408,8 +422,8 @@ export async function importFullBackupPackage(rawJson: string): Promise<{
   const cacheEntries: { url: string; blob: Blob }[] = [];
 
   for (const entry of mediaFiles) {
-    if (!entry?.url?.startsWith('/api/media/') || !entry.dataUrl) continue;
-    const cleanName = entry.url.replace(/^\/api\/media\//, '').split('?')[0];
+    if (!entry?.url || !isManageableMediaUrl(entry.url) || !entry.dataUrl) continue;
+    const cleanName = extractBackupFilename(entry.url);
     if (!cleanName) continue;
     const blob = dataUrlToBlob(entry.dataUrl, entry.mimeType);
     filesToUpload.push(new File([blob], cleanName, { type: blob.type }));

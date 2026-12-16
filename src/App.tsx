@@ -19,6 +19,12 @@ import {
 } from 'lucide-react';
 import type { BusinessSettings, UserPublic } from '../shared/types';
 import { apiFetch, getAuthToken, registerSessionHandlers, setAuthToken } from './lib/api';
+import {
+  configureSupabaseClient,
+  getFreshSupabaseAccessToken,
+  subscribeSupabaseAuthState,
+  supabaseSignOut,
+} from './lib/supabase';
 import { LanguageProvider, useI18n } from './lib/i18n';
 import {
   checkAndRecoverWorkspaceOnBoot,
@@ -54,7 +60,8 @@ function AppContent() {
     checked: boolean;
     needsInitialSetup: boolean;
     envPasscodeActive: boolean;
-  }>({ checked: false, needsInitialSetup: false, envPasscodeActive: false });
+    supabaseEnabled: boolean;
+  }>({ checked: false, needsInitialSetup: false, envPasscodeActive: false, supabaseEnabled: false });
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
   const [activeTab, setActiveTab] = useState<NavId>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -139,11 +146,32 @@ function AppContent() {
 
   async function initAuth() {
     try {
-      const status = await apiFetch<{ needsInitialSetup: boolean; envPasscodeActive: boolean }>(
-        '/api/auth/status'
-      );
+      const status = await apiFetch<{
+        needsInitialSetup: boolean;
+        envPasscodeActive: boolean;
+        supabaseEnabled?: boolean;
+        supabaseUrl?: string | null;
+        supabaseAnonKey?: string | null;
+      }>('/api/auth/status');
+
+      if (status.supabaseEnabled && status.supabaseUrl && status.supabaseAnonKey) {
+        configureSupabaseClient(status.supabaseUrl, status.supabaseAnonKey);
+      }
+
       let resolvedUser: UserPublic | null = null;
-      if (getAuthToken()) {
+      const sbToken = status.supabaseEnabled
+        ? await getFreshSupabaseAccessToken().catch(() => null)
+        : null;
+
+      if (sbToken) {
+        try {
+          setAuthToken(sbToken);
+          const me = await apiFetch<{ user: UserPublic }>('/api/auth/me');
+          resolvedUser = me.user;
+        } catch {
+          setAuthToken(null);
+        }
+      } else if (getAuthToken()) {
         try {
           const me = await apiFetch<{ user: UserPublic }>('/api/auth/me');
           resolvedUser = me.user;
@@ -156,13 +184,21 @@ function AppContent() {
         checked: true,
         needsInitialSetup: status.needsInitialSetup && !resolvedUser,
         envPasscodeActive: status.envPasscodeActive,
+        supabaseEnabled: Boolean(status.supabaseEnabled),
       });
     } catch {
-      setAuthStatus({ checked: true, needsInitialSetup: false, envPasscodeActive: false });
+      setAuthStatus({
+        checked: true,
+        needsInitialSetup: false,
+        envPasscodeActive: false,
+        supabaseEnabled: false,
+      });
     }
   }
 
   useEffect(() => {
+    let active = true;
+    let unsubscribeSupabase: (() => void) | null = null;
     initAutoBackupListener();
     registerSessionHandlers({
       onUnauthorized: () => {
@@ -171,12 +207,32 @@ function AppContent() {
         setBootRecoveryDoneForUserId(null);
       },
     });
-    void initAuth();
+
+    void initAuth().then(() => {
+      if (!active) return;
+      unsubscribeSupabase = subscribeSupabaseAuthState(async ({ session }) => {
+        if (!active) return;
+        if (session?.access_token) {
+          setAuthToken(session.access_token);
+          try {
+            const me = await apiFetch<{ user: UserPublic }>('/api/auth/me');
+            if (active) {
+              setCurrentUser(me.user);
+            }
+          } catch {
+            if (active) setAuthToken(null);
+          }
+        }
+      });
+    });
+
     const onOnline = () => {
       void syncWorkspaceSnapshotFromServer();
     };
     window.addEventListener('online', onOnline);
     return () => {
+      active = false;
+      unsubscribeSupabase?.();
       window.removeEventListener('online', onOnline);
     };
   }, []);
@@ -230,6 +286,7 @@ function AppContent() {
   }, [currentUser, activeTab]);
 
   async function handleLogout() {
+    await supabaseSignOut();
     setAuthToken(null);
     setCurrentUser(null);
     setBootRecoveryDoneForUserId(null);
@@ -252,6 +309,7 @@ function AppContent() {
       <AuthGate
         needsInitialSetup={authStatus.needsInitialSetup}
         envPasscodeActive={authStatus.envPasscodeActive}
+        supabaseEnabled={authStatus.supabaseEnabled}
         onAuthenticated={(user) => {
           setCurrentUser(user);
           setAuthStatus((prev) => ({ ...prev, needsInitialSetup: false }));

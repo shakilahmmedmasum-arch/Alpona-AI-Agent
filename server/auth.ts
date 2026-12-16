@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 import type { UserPublic, UserRole } from '../shared/types.js';
 import { DATA_DIR, getStore } from './store.js';
+import { isSupabaseAuthConfigured, verifySupabaseAccessToken } from '../src/lib/supabase-admin.ts';
+import { upsertExternalAuthUser } from '../src/db/workspace.ts';
 
 function resolveSessionSecret(): string {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) {
@@ -31,6 +33,7 @@ const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 export interface SessionPayload {
   userId: string;
+  uid?: string;
   email: string;
   name: string;
   role: UserRole;
@@ -92,13 +95,58 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'অনুমোদিত অ্যাক্সেস প্রয়োজন। অনুগ্রহ করে লগইন করুন।' });
     return;
   }
   const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    res.status(401).json({ error: 'অনুমোদিত অ্যাক্সেস প্রয়োজন। অনুগ্রহ করে লগইন করুন।' });
+    return;
+  }
+
+  // 1. Primary: Verify Supabase JWT access token when Supabase Auth is configured
+  if (token.split('.').length === 3 && isSupabaseAuthConfigured()) {
+    let verified: { uid: string; email: string; name?: string } | null = null;
+    try {
+      verified = await verifySupabaseAccessToken(token);
+    } catch (error) {
+      console.error('Error verifying Supabase access token:', error);
+      res.status(401).json({ error: 'সেশন মেয়াদ উত্তীর্ণ বা অবৈধ। পুনরায় Supabase দিয়ে লগইন করুন।' });
+      return;
+    }
+
+    if (!verified) {
+      res.status(401).json({ error: 'সেশন মেয়াদ উত্তীর্ণ বা অবৈধ। পুনরায় লগইন করুন।' });
+      return;
+    }
+
+    try {
+      const syncedUser = await upsertExternalAuthUser(verified.uid, verified.email, verified.name);
+      req.user = {
+        userId: syncedUser.id,
+        uid: syncedUser.uid,
+        email: syncedUser.email,
+        name: syncedUser.name,
+        role: syncedUser.role,
+        exp: Date.now() + TOKEN_TTL_MS,
+      };
+      next();
+      return;
+    } catch (error) {
+      console.error('Error syncing Supabase user to database:', error);
+      res.status(500).json({ error: 'ব্যবহারকারী তথ্য ডাটাবেজে সংরক্ষণ করা যায়নি।' });
+      return;
+    }
+  }
+
+  // 2. Secondary: Verify HMAC session token (legacy / ADMIN_PASSCODE / team login)
   const session = verifySessionToken(token);
   if (!session) {
     res.status(401).json({ error: 'সেশন মেয়াদ উত্তীর্ণ বা অবৈধ। পুনরায় লগইন করুন।' });
@@ -106,8 +154,14 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
 
   const db = getStore();
+  const normalizedSessionEmail = session.email?.trim().toLowerCase();
   let stillExists =
-    session.userId === 'env-admin' || db.users.some((u) => u.id === session.userId);
+    session.userId === 'env-admin' ||
+    db.users.some(
+      (u) =>
+        u.id === session.userId ||
+        (normalizedSessionEmail ? u.email === normalizedSessionEmail : false)
+    );
   if (!stillExists && process.env.VERCEL && db.users.length === 0 && session.email) {
     db.users.push({
       id: session.userId,

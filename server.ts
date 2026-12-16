@@ -48,6 +48,28 @@ import {
   testMetaConnections,
   verifyMetaWebhookSignature,
 } from './server/metaService.js';
+import {
+  claimOrCreateLocalAdminSqlUser,
+  createLocalSqlUser,
+  deleteMediaAssetFromPostgres,
+  deleteSqlUserById,
+  ensureSqlWorkspaceLoaded,
+  getExistingMediaFilenamesInPostgres,
+  getMediaAssetFromPostgres,
+  isSqlConfigured,
+  listSqlUsers,
+  saveMediaAssetToPostgres,
+  syncStoreToPostgres,
+} from './src/db/workspace.ts';
+import { getPublicSupabaseConfig } from './src/lib/supabase-admin.ts';
+import {
+  deleteProductMediaFromSupabaseStorage,
+  downloadProductMediaFromSupabaseStorage,
+  extractMediaFilenameFromUrl,
+  isAllowedSupabaseStorageUrl,
+  isSupabaseStorageConfigured,
+  uploadProductMediaToSupabaseStorage,
+} from './src/lib/supabase-storage.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
@@ -137,6 +159,7 @@ app.post('/api/webhooks/meta', express.raw({ type: 'application/json', limit: '5
   if (process.env.VERCEL) {
     try {
       await processMetaWebhookPayload(parsedPayload, baseUrl);
+      await syncStoreToPostgres(getStore());
     } catch (err) {
       addWebhookLog({
         platform: 'system',
@@ -150,32 +173,57 @@ app.post('/api/webhooks/meta', express.raw({ type: 'application/json', limit: '5
 
   res.status(200).send('EVENT_RECEIVED');
 
-  processMetaWebhookPayload(parsedPayload, baseUrl).catch((err) => {
-    addWebhookLog({
-      platform: 'system',
-      eventType: 'webhook_processing_error',
-      message: err instanceof Error ? err.message : String(err),
+  processMetaWebhookPayload(parsedPayload, baseUrl)
+    .then(() => syncStoreToPostgres(getStore()))
+    .catch((err) => {
+      addWebhookLog({
+        platform: 'system',
+        eventType: 'webhook_processing_error',
+        message: err instanceof Error ? err.message : String(err),
+      });
     });
-  });
 });
 
 // Standard JSON middleware for all other API routes
 app.use(express.json({ limit: '10mb' }));
+
+// Lazy PostgreSQL hydration on incoming API requests (no eager startup probes)
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
+  try {
+    await ensureSqlWorkspaceLoaded();
+    next();
+  } catch (err) {
+    console.error('SQL workspace hydration error:', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Database connection failed.',
+    });
+  }
+});
 
 // ==========================================
 // 2. AUTHENTICATION & RBAC
 // ==========================================
 app.get('/api/auth/status', (_req, res) => {
   const db = getStore();
+  const supabaseCfg = getPublicSupabaseConfig();
+  const hasPasswordUser = db.users.some((u) => Boolean(u.passwordHash && u.passwordHash.includes(':')));
   res.json({
-    needsInitialSetup: db.users.length === 0 && !isEnvPasscodeConfigured(),
+    needsInitialSetup: !hasPasswordUser && !isEnvPasscodeConfigured() && !supabaseCfg.supabaseEnabled,
     envPasscodeActive: isEnvPasscodeConfigured(),
+    supabaseEnabled: supabaseCfg.supabaseEnabled,
+    supabaseUrl: supabaseCfg.supabaseUrl,
+    supabaseAnonKey: supabaseCfg.supabaseAnonKey,
   });
 });
 
-app.post('/api/auth/setup', (req, res) => {
+app.post('/api/auth/setup', async (req, res) => {
   const db = getStore();
-  if (db.users.length > 0 || isEnvPasscodeConfigured()) {
+  const hasPasswordUser = db.users.some((u) => Boolean(u.passwordHash && u.passwordHash.includes(':')));
+  if (hasPasswordUser || isEnvPasscodeConfigured()) {
     res.status(409).json({ error: 'অ্যাডমিন অ্যাকাউন্ট ইতোমধ্যে সেটআপ করা হয়েছে।' });
     return;
   }
@@ -190,16 +238,42 @@ app.post('/api/auth/setup', (req, res) => {
     return;
   }
 
-  const user = createUserRecord({
-    name,
-    email,
-    passwordHash: hashPassword(password),
-    role: 'admin',
-  });
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    const pwHash = hashPassword(password);
+    let user = db.users.find((u) => u.email === cleanEmail);
+    if (user) {
+      user.name = name.trim();
+      user.passwordHash = pwHash;
+      user.role = 'admin';
+      saveStore(db);
+    } else {
+      user = createUserRecord({
+        name,
+        email: cleanEmail,
+        passwordHash: pwHash,
+        role: 'admin',
+      });
+    }
 
-  const publicUser = toPublicUser(user);
-  const token = signSessionToken(publicUser);
-  res.status(201).json({ token, user: publicUser });
+    let publicUser = toPublicUser(user);
+    if (isSqlConfigured()) {
+      const claimed = await claimOrCreateLocalAdminSqlUser({
+        uid: user.id,
+        name: user.name,
+        email: user.email,
+        passwordHash: pwHash,
+      });
+      user.id = claimed.id;
+      saveStore(db);
+      publicUser = claimed;
+    }
+
+    const token = signSessionToken(publicUser);
+    res.status(201).json({ token, user: publicUser });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'অ্যাডমিন সেটআপ ব্যর্থ হয়েছে।' });
+  }
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -248,12 +322,21 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ user: req.user });
 });
 
-app.get('/api/users', requireAuth, requireRole('admin'), (_req, res) => {
-  const db = getStore();
-  res.json({ users: db.users.map(toPublicUser) });
+app.get('/api/users', requireAuth, requireRole('admin'), async (_req, res) => {
+  try {
+    if (isSqlConfigured()) {
+      const users = await listSqlUsers();
+      res.json({ users });
+      return;
+    }
+    const db = getStore();
+    res.json({ users: db.users.map(toPublicUser) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ব্যবহারকারী তালিকা লোড ব্যর্থ।' });
+  }
 });
 
-app.post('/api/users', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/users', requireAuth, requireRole('admin'), async (req, res) => {
   const { name, email, password, role } = req.body as {
     name?: string;
     email?: string;
@@ -270,30 +353,60 @@ app.post('/api/users', requireAuth, requireRole('admin'), (req, res) => {
     res.status(409).json({ error: 'এই ইমেইল দিয়ে ইতোমধ্যে অ্যাকাউন্ট রয়েছে।' });
     return;
   }
-  const user = createUserRecord({
-    name,
-    email,
-    passwordHash: hashPassword(password),
-    role: validRole,
-  });
-  res.status(201).json({ user: toPublicUser(user) });
+  try {
+    const pwHash = hashPassword(password);
+    const user = createUserRecord({
+      name,
+      email,
+      passwordHash: pwHash,
+      role: validRole,
+    });
+    if (isSqlConfigured()) {
+      const created = await createLocalSqlUser({
+        uid: user.id,
+        name: user.name,
+        email: user.email,
+        passwordHash: pwHash,
+        role: validRole,
+      });
+      user.id = created.id;
+      saveStore(db);
+      res.status(201).json({ user: created });
+      return;
+    }
+    res.status(201).json({ user: toPublicUser(user) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'সদস্য তৈরি ব্যর্থ।' });
+  }
 });
 
-app.delete('/api/users/:id', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
+app.delete('/api/users/:id', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
   const targetId = String(req.params.id);
   if (req.user?.userId === targetId) {
     res.status(400).json({ error: 'নিজের অ্যাডমিন অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
     return;
   }
-  const db = getStore();
-  const idx = db.users.findIndex((u) => u.id === targetId);
-  if (idx === -1) {
-    res.status(404).json({ error: 'ব্যবহারকারী পাওয়া যায়নি।' });
-    return;
+  try {
+    if (isSqlConfigured()) {
+      const deleted = await deleteSqlUserById(targetId);
+      if (!deleted) {
+        res.status(404).json({ error: 'ব্যবহারকারী পাওয়া যায়নি।' });
+        return;
+      }
+    }
+    const db = getStore();
+    const idx = db.users.findIndex((u) => u.id === targetId);
+    if (idx !== -1) {
+      db.users.splice(idx, 1);
+      saveStore(db);
+    } else if (!isSqlConfigured()) {
+      res.status(404).json({ error: 'ব্যবহারকারী পাওয়া যায়নি।' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'সদস্য মুছে ফেলা ব্যর্থ।' });
   }
-  db.users.splice(idx, 1);
-  saveStore(db);
-  res.json({ ok: true });
 });
 
 // ==========================================
@@ -361,21 +474,118 @@ const upload = multer({
   },
 });
 
+function removeLocalUploadedFile(filename: string): void {
+  if (!filename || !/^[a-zA-Z0-9_.-]+$/.test(filename)) return;
+  try {
+    const targetPath = path.resolve(UPLOAD_DIR, filename);
+    if (targetPath.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
+  } catch {
+    // Non-fatal local cache cleanup
+  }
+}
+
+async function cleanupOrphanedMediaUrls(candidateUrls: string[]): Promise<void> {
+  if (candidateUrls.length === 0) return;
+  const db = getStore();
+  const activeUrls = new Set<string>();
+  const activeFilenames = new Set<string>();
+
+  const registerActiveUrl = (url?: string) => {
+    if (!url) return;
+    activeUrls.add(url);
+    const fname = extractMediaFilenameFromUrl(url);
+    if (fname) activeFilenames.add(fname);
+  };
+
+  for (const prod of db.products) {
+    for (const img of prod.images) registerActiveUrl(img.url);
+    if (prod.videoUrl) registerActiveUrl(prod.videoUrl);
+  }
+  for (const conv of db.conversations) {
+    for (const msg of conv.messages) {
+      if (!Array.isArray(msg.attachments)) continue;
+      for (const att of msg.attachments) registerActiveUrl(att.url);
+    }
+  }
+
+  const orphanedUrls: string[] = [];
+  const orphanedFilenames = new Set<string>();
+  for (const rawUrl of candidateUrls) {
+    if (!rawUrl || activeUrls.has(rawUrl)) continue;
+    const fname = extractMediaFilenameFromUrl(rawUrl);
+    if (fname && activeFilenames.has(fname)) continue;
+    orphanedUrls.push(rawUrl);
+    if (fname) orphanedFilenames.add(fname);
+  }
+
+  if (orphanedUrls.length === 0 && orphanedFilenames.size === 0) return;
+
+  if (isSupabaseStorageConfigured()) {
+    await deleteProductMediaFromSupabaseStorage(orphanedUrls).catch(() => 0);
+  }
+  for (const fname of orphanedFilenames) {
+    await deleteMediaAssetFromPostgres(fname).catch(() => {});
+    removeLocalUploadedFile(fname);
+  }
+}
+
 app.post(
   '/api/media/upload',
   requireAuth,
   requireRole('admin', 'manager'),
   upload.array('files', 100),
-  (req, res) => {
+  async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
-    const uploaded = files.map((f) => ({
-      url: `/api/media/${f.filename}`,
-      filename: f.filename,
-      originalName: f.originalname,
-      mimeType: f.mimetype,
-      size: f.size,
-    }));
-    res.status(201).json({ files: uploaded });
+    const useSupabaseStorage = isSupabaseStorageConfigured();
+    try {
+      const uploaded: {
+        url: string;
+        filename: string;
+        originalName: string;
+        mimeType: string;
+        size: number;
+        storagePath?: string;
+        bucket?: string;
+      }[] = [];
+
+      for (const f of files) {
+        const buf = fs.readFileSync(f.path);
+        const mimeType = f.mimetype || 'image/webp';
+        if (isSqlConfigured()) {
+          await saveMediaAssetToPostgres(f.filename, mimeType, buf);
+        }
+        if (useSupabaseStorage) {
+          const sb = await uploadProductMediaToSupabaseStorage({
+            filename: f.filename,
+            mimeType,
+            buffer: buf,
+            folder: 'catalog',
+          });
+          uploaded.push({
+            url: sb.publicUrl,
+            filename: f.filename,
+            originalName: f.originalname,
+            mimeType,
+            size: f.size,
+            storagePath: sb.storagePath,
+            bucket: sb.bucket,
+          });
+        } else {
+          uploaded.push({
+            url: `/api/media/${f.filename}`,
+            filename: f.filename,
+            originalName: f.originalname,
+            mimeType,
+            size: f.size,
+          });
+        }
+      }
+      res.status(201).json({ files: uploaded });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'ছবি সংরক্ষণে সমস্যা হয়েছে।' });
+    }
   }
 );
 
@@ -433,44 +643,198 @@ app.post(
   requireAuth,
   requireRole('admin', 'manager'),
   restoreUpload.array('files', 50),
-  (req, res) => {
+  async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
-    res.status(201).json({
-      restored: files.map((f) => `/api/media/${f.filename}`),
-    });
+    const useSupabaseStorage = isSupabaseStorageConfigured();
+    try {
+      const restoredUrls: string[] = [];
+      for (const f of files) {
+        const buf = fs.readFileSync(f.path);
+        const mimeType = f.mimetype || 'image/webp';
+        if (isSqlConfigured()) {
+          await saveMediaAssetToPostgres(f.filename, mimeType, buf);
+        }
+        if (useSupabaseStorage) {
+          const sb = await uploadProductMediaToSupabaseStorage({
+            filename: f.filename,
+            mimeType,
+            buffer: buf,
+            folder: 'catalog',
+          });
+          restoredUrls.push(sb.publicUrl);
+        } else {
+          restoredUrls.push(`/api/media/${f.filename}`);
+        }
+      }
+      res.status(201).json({
+        restored: restoredUrls,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'ছবি পুনরুদ্ধারে সমস্যা হয়েছে।' });
+    }
   }
 );
 
-app.post('/api/media/check-missing', requireAuth, (req, res) => {
+app.post('/api/media/check-missing', requireAuth, async (req, res) => {
   getStore();
   const body = req.body as { urls?: string[] };
   const urls = Array.isArray(body.urls) ? body.urls : [];
-  const missing: string[] = [];
+  const candidateFilenames: string[] = [];
   const prefix = '/api/media/';
   for (const rawUrl of urls) {
-    if (typeof rawUrl !== 'string' || !rawUrl.startsWith(prefix)) continue;
+    if (typeof rawUrl !== 'string') continue;
+    if (isAllowedSupabaseStorageUrl(rawUrl)) continue;
+    if (!rawUrl.startsWith(prefix)) continue;
     const filename = rawUrl.slice(prefix.length).split('?')[0];
     if (!filename || !/^[a-zA-Z0-9_.-]+$/.test(filename)) continue;
     if (!resolveMediaFilePath(filename)) {
-      missing.push(filename);
+      candidateFilenames.push(filename);
     }
   }
-  res.json({ missing: Array.from(new Set(missing)) });
+  const uniqueMissing = Array.from(new Set(candidateFilenames));
+  if (uniqueMissing.length > 0 && isSqlConfigured()) {
+    const inPg = await getExistingMediaFilenamesInPostgres(uniqueMissing);
+    res.json({ missing: uniqueMissing.filter((f) => !inPg.has(f)) });
+    return;
+  }
+  res.json({ missing: uniqueMissing });
 });
 
-app.get('/api/media/:filename', (req, res) => {
+app.put(
+  '/api/media/:filename',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  upload.single('file'),
+  async (req, res) => {
+    const targetFilename = String(req.params.filename || '');
+    const uploadedFile = req.file as Express.Multer.File | undefined;
+    if (!uploadedFile) {
+      res.status(400).json({ error: 'নতুন ছবি ফাইল নির্বাচন করুন।' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9_.-]+$/.test(targetFilename) || !ALLOWED_EXT_RE.test(targetFilename)) {
+      removeLocalUploadedFile(uploadedFile.filename);
+      res.status(400).json({ error: 'অবৈধ ফাইলের নাম।' });
+      return;
+    }
+
+    try {
+      getStore();
+      const buf = fs.readFileSync(uploadedFile.path);
+      const targetPath = path.resolve(UPLOAD_DIR, targetFilename);
+      if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+        removeLocalUploadedFile(uploadedFile.filename);
+        res.status(400).json({ error: 'অবৈধ ফাইল পাথ।' });
+        return;
+      }
+      fs.writeFileSync(targetPath, buf);
+      if (uploadedFile.filename !== targetFilename) {
+        removeLocalUploadedFile(uploadedFile.filename);
+      }
+
+      const mimeType = uploadedFile.mimetype || 'image/webp';
+      if (isSqlConfigured()) {
+        await saveMediaAssetToPostgres(targetFilename, mimeType, buf);
+      }
+
+      if (isSupabaseStorageConfigured()) {
+        const sb = await uploadProductMediaToSupabaseStorage({
+          filename: targetFilename,
+          mimeType,
+          buffer: buf,
+          folder: 'catalog',
+        });
+        res.json({
+          url: sb.publicUrl,
+          filename: targetFilename,
+          mimeType,
+          size: buf.length,
+          storagePath: sb.storagePath,
+          bucket: sb.bucket,
+        });
+        return;
+      }
+
+      res.json({
+        url: `/api/media/${targetFilename}`,
+        filename: targetFilename,
+        mimeType,
+        size: buf.length,
+      });
+    } catch (err) {
+      removeLocalUploadedFile(uploadedFile.filename);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'ছবি আপডেট করা যায়নি।' });
+    }
+  }
+);
+
+app.delete('/api/media/:filename', requireAuth, requireRole('admin', 'manager'), async (req, res) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+    res.status(400).json({ error: 'অবৈধ ফাইলের নাম।' });
+    return;
+  }
+
+  try {
+    let storageDeleted = 0;
+    if (isSupabaseStorageConfigured()) {
+      storageDeleted = await deleteProductMediaFromSupabaseStorage([filename]);
+    }
+    await deleteMediaAssetFromPostgres(filename);
+    removeLocalUploadedFile(filename);
+    res.json({ ok: true, deletedFilename: filename, storageDeleted });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ছবি মুছে ফেলা যায়নি।' });
+  }
+});
+
+app.get('/api/media/:filename', async (req, res) => {
   const filename = String(req.params.filename || '');
   if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) {
     res.status(400).send('Invalid filename');
     return;
   }
   const resolved = resolveMediaFilePath(filename);
-  if (!resolved) {
-    res.status(404).send('Not found');
+  if (resolved) {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(resolved);
     return;
   }
-  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  res.sendFile(resolved);
+  const pgAsset = await getMediaAssetFromPostgres(filename);
+  if (pgAsset) {
+    try {
+      getStore();
+      const targetPath = path.resolve(UPLOAD_DIR, filename);
+      if (targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+        fs.writeFileSync(targetPath, pgAsset.buffer);
+      }
+    } catch {
+      // Non-fatal disk cache write
+    }
+    res.setHeader('Content-Type', pgAsset.mimeType || 'image/webp');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(pgAsset.buffer);
+    return;
+  }
+  if (isSupabaseStorageConfigured()) {
+    const sbAsset = await downloadProductMediaFromSupabaseStorage(filename).catch(() => null);
+    if (sbAsset) {
+      try {
+        getStore();
+        const targetPath = path.resolve(UPLOAD_DIR, filename);
+        if (targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+          fs.writeFileSync(targetPath, sbAsset.buffer);
+        }
+      } catch {
+        // Non-fatal disk cache write
+      }
+      res.setHeader('Content-Type', sbAsset.mimeType || 'image/webp');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(sbAsset.buffer);
+      return;
+    }
+  }
+  res.status(404).send('Not found');
 });
 
 // ==========================================
@@ -481,10 +845,14 @@ app.get('/api/products', requireAuth, (_req, res) => {
   res.json({ products: db.products });
 });
 
-app.post('/api/products', requireAuth, requireRole('admin', 'manager'), (req, res) => {
+app.post('/api/products', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const body = req.body as Partial<Product>;
   if (!body.name?.trim() || typeof body.wholesalePrice !== 'number' || body.wholesalePrice < 0) {
     res.status(400).json({ error: 'পণ্যের নাম এবং সঠিক পাইকারি দাম প্রদান করুন।' });
+    return;
+  }
+  if (Array.isArray(body.images) && body.images.length > 100) {
+    res.status(400).json({ error: 'প্রতিটি পণ্যে সর্বোচ্চ ১০০টি ছবি যুক্ত করা যাবে।' });
     return;
   }
   const db = getStore();
@@ -522,11 +890,18 @@ app.post('/api/products', requireAuth, requireRole('admin', 'manager'), (req, re
 
   db.products.unshift(product);
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    db.products.shift();
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ডাটাবেজে পণ্য সংরক্ষণ ব্যর্থ হয়েছে।' });
+    return;
+  }
   warmCatalogImageEmbeddings();
   res.status(201).json({ product });
 });
 
-app.put('/api/products/:id', requireAuth, requireRole('admin', 'manager'), (req, res) => {
+app.put('/api/products/:id', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const db = getStore();
   const idx = db.products.findIndex((p) => p.id === id);
@@ -536,6 +911,10 @@ app.put('/api/products/:id', requireAuth, requireRole('admin', 'manager'), (req,
   }
   const existing = db.products[idx];
   const body = req.body as Partial<Product>;
+  if (Array.isArray(body.images) && body.images.length > 100) {
+    res.status(400).json({ error: 'প্রতিটি পণ্যে সর্বোচ্চ ১০০টি ছবি যুক্ত করা যাবে।' });
+    return;
+  }
   const images = Array.isArray(body.images) ? body.images.slice(0, 100) : existing.images;
 
   const updated: Product = {
@@ -572,11 +951,30 @@ app.put('/api/products/:id', requireAuth, requireRole('admin', 'manager'), (req,
 
   db.products[idx] = updated;
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    db.products[idx] = existing;
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ডাটাবেজে পণ্য আপডেট ব্যর্থ হয়েছে।' });
+    return;
+  }
+
+  const nextUrlSet = new Set(updated.images.map((i) => i.url));
+  const removedUrls = existing.images
+    .map((i) => i.url)
+    .filter((u) => !nextUrlSet.has(u));
+  if (existing.videoUrl && existing.videoUrl !== updated.videoUrl) {
+    removedUrls.push(existing.videoUrl);
+  }
+  if (removedUrls.length > 0) {
+    void cleanupOrphanedMediaUrls(removedUrls);
+  }
+
   warmCatalogImageEmbeddings();
   res.json({ product: updated });
 });
 
-app.delete('/api/products/:id', requireAuth, requireRole('admin', 'manager'), (req, res) => {
+app.delete('/api/products/:id', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const db = getStore();
   const idx = db.products.findIndex((p) => p.id === id);
@@ -584,8 +982,23 @@ app.delete('/api/products/:id', requireAuth, requireRole('admin', 'manager'), (r
     res.status(404).json({ error: 'পণ্যটি পাওয়া যায়নি।' });
     return;
   }
+  const removed = db.products[idx];
   db.products.splice(idx, 1);
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    db.products.splice(idx, 0, removed);
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ডাটাবেজ থেকে পণ্য মুছে ফেলা ব্যর্থ।' });
+    return;
+  }
+  const orphanCandidates = [
+    ...removed.images.map((i) => i.url),
+    ...(removed.videoUrl ? [removed.videoUrl] : []),
+  ];
+  if (orphanCandidates.length > 0) {
+    void cleanupOrphanedMediaUrls(orphanCandidates);
+  }
   res.json({ ok: true });
 });
 
@@ -597,8 +1010,9 @@ app.get('/api/ai-brain', requireAuth, (_req, res) => {
   res.json({ aiBrain: db.aiBrain });
 });
 
-app.put('/api/ai-brain', requireAuth, requireRole('admin', 'manager'), (req, res) => {
+app.put('/api/ai-brain', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const db = getStore();
+  const prevBrain = db.aiBrain;
   const body = req.body as Partial<AIBrainConfig>;
   db.aiBrain = {
     ...db.aiBrain,
@@ -607,6 +1021,13 @@ app.put('/api/ai-brain', requireAuth, requireRole('admin', 'manager'), (req, res
     updatedAt: new Date().toISOString(),
   };
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    db.aiBrain = prevBrain;
+    res.status(500).json({ error: err instanceof Error ? err.message : 'AI ব্রেইন সেভ ব্যর্থ হয়েছে।' });
+    return;
+  }
   res.json({ aiBrain: db.aiBrain });
 });
 
@@ -640,7 +1061,7 @@ app.get('/api/testing-chat', requireAuth, (_req, res) => {
   res.json({ conversation: conv });
 });
 
-app.post('/api/testing-chat/reset', requireAuth, (_req, res) => {
+app.post('/api/testing-chat/reset', requireAuth, async (req: AuthenticatedRequest, res) => {
   const db = getStore();
   const idx = db.conversations.findIndex((c) => c.id === 'conv_testing_sandbox');
   if (idx !== -1) {
@@ -648,10 +1069,15 @@ app.post('/api/testing-chat/reset', requireAuth, (_req, res) => {
     saveStore(db);
   }
   const fresh = getOrCreateTestingConversation();
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch {
+    // Non-fatal sync for sandbox reset
+  }
   res.json({ conversation: fresh });
 });
 
-app.post('/api/testing-chat/message', requireAuth, async (req, res) => {
+app.post('/api/testing-chat/message', requireAuth, async (req: AuthenticatedRequest, res) => {
   const { text, audioBase64, audioMimeType, selectedAttachments, uploadedImages } = req.body as {
     text?: string;
     audioBase64?: string;
@@ -700,7 +1126,11 @@ app.post('/api/testing-chat/message', requireAuth, async (req, res) => {
       const fname = `chat_${Date.now()}_${crypto.randomUUID().slice(0, 8)}${ext}`;
       try {
         const cleanB64 = img.dataBase64.replace(/^data:[^;]+;base64,/, '');
-        fs.writeFileSync(path.resolve(UPLOAD_DIR, fname), Buffer.from(cleanB64, 'base64'));
+        const buf = Buffer.from(cleanB64, 'base64');
+        fs.writeFileSync(path.resolve(UPLOAD_DIR, fname), buf);
+        if (isSqlConfigured()) {
+          await saveMediaAssetToPostgres(fname, img.mimeType, buf).catch(() => {});
+        }
         imageAttachments.push({
           type: 'image',
           url: `/api/media/${fname}`,
@@ -759,6 +1189,7 @@ app.post('/api/testing-chat/message', requireAuth, async (req, res) => {
       images: rawImagesForAI.length > 0 ? rawImagesForAI : undefined,
     });
     const updatedConv = getOrCreateTestingConversation();
+    await syncStoreToPostgres(getStore(), req.user?.uid).catch(() => {});
     res.json({
       userMessage,
       replyMessage: turn.replyMessage,
@@ -769,6 +1200,7 @@ app.post('/api/testing-chat/message', requireAuth, async (req, res) => {
       conversation: updatedConv,
     });
   } catch (err) {
+    await syncStoreToPostgres(getStore(), req.user?.uid).catch(() => {});
     const msg = err instanceof Error ? err.message : String(err);
     res.status(502).json({ error: msg, conversation: getOrCreateTestingConversation() });
   }
@@ -785,7 +1217,7 @@ app.get('/api/conversations', requireAuth, (_req, res) => {
   res.json({ conversations: inboxConvs });
 });
 
-app.get('/api/conversations/:id', requireAuth, (req, res) => {
+app.get('/api/conversations/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const db = getStore();
   const conv = db.conversations.find((c) => c.id === id);
@@ -796,11 +1228,12 @@ app.get('/api/conversations/:id', requireAuth, (req, res) => {
   if (conv.unreadCount > 0) {
     conv.unreadCount = 0;
     saveStore(db);
+    await syncStoreToPostgres(db, req.user?.uid).catch(() => {});
   }
   res.json({ conversation: conv });
 });
 
-app.post('/api/conversations/:id/toggle-ai', requireAuth, (req, res) => {
+app.post('/api/conversations/:id/toggle-ai', requireAuth, async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const { aiEnabled, reason } = req.body as { aiEnabled?: boolean; reason?: string };
   const db = getStore();
@@ -814,6 +1247,12 @@ app.post('/api/conversations/:id/toggle-ai', requireAuth, (req, res) => {
     ? undefined
     : reason || 'অ্যাডমিন ম্যানুয়ালি এআই পজ করেছেন';
   saveStore(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'AI স্ট্যাটাস সেভ ব্যর্থ।' });
+    return;
+  }
   res.json({ conversation: conv });
 });
 
@@ -870,6 +1309,12 @@ app.post('/api/conversations/:id/send', requireAuth, async (req: AuthenticatedRe
   conv.lastMessageText = agentMsg.text;
   conv.lastMessageAt = now;
   saveStore(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'বার্তা ডাটাবেজে সংরক্ষণ ব্যর্থ।' });
+    return;
+  }
 
   const delivery = await dispatchOutboundPlatformMessage(conv, agentMsg, getBaseUrl(req));
   res.json({ message: agentMsg, conversation: conv, platformDelivery: delivery });
@@ -883,7 +1328,7 @@ app.get('/api/orders', requireAuth, (_req, res) => {
   res.json({ orders: db.orders });
 });
 
-app.post('/api/orders', requireAuth, requireRole('admin', 'manager'), (req: AuthenticatedRequest, res) => {
+app.post('/api/orders', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const {
     customerName,
     customerPhone,
@@ -971,10 +1416,18 @@ app.post('/api/orders', requireAuth, requireRole('admin', 'manager'), (req: Auth
   product.stock -= quantity;
   db.orders.unshift(order);
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    product.stock += quantity;
+    db.orders.shift();
+    res.status(500).json({ error: err instanceof Error ? err.message : 'অর্ডার সংরক্ষণ ব্যর্থ হয়েছে।' });
+    return;
+  }
   res.status(201).json({ order });
 });
 
-app.patch('/api/orders/:id/status', requireAuth, (req: AuthenticatedRequest, res) => {
+app.patch('/api/orders/:id/status', requireAuth, async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const { status, note } = req.body as { status?: OrderStatus; note?: string };
   const validStatuses: OrderStatus[] = [
@@ -1025,10 +1478,16 @@ app.patch('/api/orders/:id/status', requireAuth, (req: AuthenticatedRequest, res
   });
 
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'অর্ডার স্ট্যাটাস আপডেট ব্যর্থ।' });
+    return;
+  }
   res.json({ order });
 });
 
-app.put('/api/orders/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthenticatedRequest, res) => {
+app.put('/api/orders/:id', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const body = req.body as {
     customerName?: string;
@@ -1172,10 +1631,16 @@ app.put('/api/orders/:id', requireAuth, requireRole('admin', 'manager'), (req: A
   });
 
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'অর্ডার সংশোধন ব্যর্থ হয়েছে।' });
+    return;
+  }
   res.json({ order });
 });
 
-app.delete('/api/orders/:id', requireAuth, requireRole('admin', 'manager'), (req, res) => {
+app.delete('/api/orders/:id', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const db = getStore();
   const idx = db.orders.findIndex((o) => o.id === id);
@@ -1194,6 +1659,12 @@ app.delete('/api/orders/:id', requireAuth, requireRole('admin', 'manager'), (req
 
   db.orders.splice(idx, 1);
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'অর্ডার মুছে ফেলা ব্যর্থ হয়েছে।' });
+    return;
+  }
   res.json({ ok: true, deletedId: id });
 });
 
@@ -1212,7 +1683,7 @@ app.get('/api/integrations', requireAuth, (req, res) => {
   });
 });
 
-app.put('/api/integrations', requireAuth, requireRole('admin'), (req, res) => {
+app.put('/api/integrations', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
   const body = req.body as {
     metaAppId?: string;
     metaAppSecret?: string;
@@ -1251,15 +1722,22 @@ app.put('/api/integrations', requireAuth, requireRole('admin'), (req, res) => {
   }
 
   saveStore(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ইন্টিগ্রেশন সেভ ব্যর্থ।' });
+    return;
+  }
   res.json({
     integration: getPublicIntegrationStatus(getBaseUrl(req)),
     logs: db.webhookLogs,
   });
 });
 
-app.post('/api/integrations/test', requireAuth, requireRole('admin'), async (req, res) => {
+app.post('/api/integrations/test', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
   const results = await testMetaConnections();
   const db = getStore();
+  await syncStoreToPostgres(db, req.user?.uid).catch(() => {});
   res.json({
     results,
     integration: getPublicIntegrationStatus(getBaseUrl(req)),
@@ -1272,8 +1750,9 @@ app.get('/api/settings', requireAuth, (_req, res) => {
   res.json({ settings: db.settings });
 });
 
-app.put('/api/settings', requireAuth, requireRole('admin'), (req, res) => {
+app.put('/api/settings', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
   const db = getStore();
+  const prevSettings = db.settings;
   const body = req.body as Partial<BusinessSettings>;
   db.settings = {
     ...db.settings,
@@ -1282,10 +1761,17 @@ app.put('/api/settings', requireAuth, requireRole('admin'), (req, res) => {
     updatedAt: new Date().toISOString(),
   };
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    db.settings = prevSettings;
+    res.status(500).json({ error: err instanceof Error ? err.message : 'সেটিংস সেভ ব্যর্থ।' });
+    return;
+  }
   res.json({ settings: db.settings });
 });
 
-app.patch('/api/settings/language', requireAuth, (req, res) => {
+app.patch('/api/settings/language', requireAuth, async (req: AuthenticatedRequest, res) => {
   const { language } = req.body as { language?: unknown };
   if (language !== 'bn' && language !== 'en') {
     res.status(400).json({ error: 'Invalid language selection.' });
@@ -1295,18 +1781,30 @@ app.patch('/api/settings/language', requireAuth, (req, res) => {
   db.settings.language = language;
   db.settings.updatedAt = new Date().toISOString();
   markStoreCustomized(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'ভাষা সেভ ব্যর্থ।' });
+    return;
+  }
   res.json({ language: db.settings.language, settings: db.settings });
 });
 
 // ==========================================
 // 9. WORKSPACE SNAPSHOT PERSISTENCE & RECOVERY
 // ==========================================
-app.get('/api/system/persistence-status', requireAuth, (_req, res) => {
+app.get('/api/system/persistence-status', requireAuth, async (_req, res) => {
   const db = getStore();
+  const missing = getMissingMediaFiles(db);
+  let effectiveMissing = missing;
+  if (missing.length > 0 && isSqlConfigured()) {
+    const inPg = await getExistingMediaFilenamesInPostgres(missing);
+    effectiveMissing = missing.filter((f) => !inPg.has(f));
+  }
   res.json({
     customizedByUser: Boolean(db.customizedByUser),
     revision: db.revision || 0,
-    missingMediaFiles: getMissingMediaFiles(db),
+    missingMediaFiles: effectiveMissing,
   });
 });
 
@@ -1325,7 +1823,7 @@ app.get('/api/system/snapshot', requireAuth, (_req, res) => {
   res.json({ snapshot });
 });
 
-app.post('/api/system/restore-snapshot', requireAuth, requireRole('admin', 'manager'), (req, res) => {
+app.post('/api/system/restore-snapshot', requireAuth, requireRole('admin', 'manager'), async (req: AuthenticatedRequest, res) => {
   const body = req.body as Partial<WorkspaceBackupSnapshot>;
   if (!Array.isArray(body.products)) {
     res.status(400).json({ error: 'Invalid workspace snapshot payload.' });
@@ -1357,13 +1855,26 @@ app.post('/api/system/restore-snapshot', requireAuth, requireRole('admin', 'mana
       : (db.revision || 0) + 1;
   db.lastModifiedAt = typeof body.updatedAt === 'string' && body.updatedAt ? body.updatedAt : new Date().toISOString();
   saveStore(db);
+  try {
+    await syncStoreToPostgres(db, req.user?.uid);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'স্ন্যাপশট রিস্টোর ব্যর্থ হয়েছে।' });
+    return;
+  }
   warmCatalogImageEmbeddings();
+
+  const missing = getMissingMediaFiles(db);
+  let effectiveMissing = missing;
+  if (missing.length > 0 && isSqlConfigured()) {
+    const inPg = await getExistingMediaFilenamesInPostgres(missing);
+    effectiveMissing = missing.filter((f) => !inPg.has(f));
+  }
 
   res.json({
     ok: true,
     revision: db.revision,
     productsCount: db.products.length,
-    missingMediaFiles: getMissingMediaFiles(db),
+    missingMediaFiles: effectiveMissing,
   });
 });
 

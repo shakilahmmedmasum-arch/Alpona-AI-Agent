@@ -26,6 +26,14 @@ import {
   verifyCustomerImagesAgainstCatalog,
   type VerifiedCustomerImageResult,
 } from './visionIndex.js';
+import { getMediaAssetFromPostgres } from '../src/db/workspace.ts';
+import {
+  downloadProductMediaFromSupabaseStorage,
+  extractMediaFilenameFromUrl,
+  extractStoragePathFromUrl,
+  isAllowedSupabaseStorageUrl,
+  isSupabaseStorageConfigured,
+} from '../src/lib/supabase-storage.ts';
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
@@ -314,18 +322,10 @@ export interface AITurnResult {
   latencyMs: number;
 }
 
-function resolveLocalImageBase64(att: MessageAttachment): ImageInput | null {
+async function resolveLocalImageBase64(att: MessageAttachment): Promise<ImageInput | null> {
   if (att.type !== 'image' || !att.url) return null;
   try {
-    let filePath = '';
-    if (att.url.startsWith('/api/media/')) {
-      const fname = att.url.slice('/api/media/'.length).split('?')[0];
-      filePath = resolveMediaFilePath(fname) || '';
-    } else if (att.url.startsWith('/src/assets/')) {
-      filePath = path.resolve(process.cwd(), att.url.replace(/^\/+/, ''));
-    }
-    if (!filePath || !fs.existsSync(filePath)) return null;
-    const ext = path.extname(filePath).toLowerCase();
+    const ext = path.extname(att.url.split('?')[0]).toLowerCase();
     const mimeMap: Record<string, string> = {
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
@@ -334,11 +334,81 @@ function resolveLocalImageBase64(att: MessageAttachment): ImageInput | null {
       '.gif': 'image/gif',
       '.avif': 'image/avif',
     };
-    const buf = fs.readFileSync(filePath);
-    return {
-      mimeType: mimeMap[ext] || 'image/webp',
-      dataBase64: buf.toString('base64'),
-    };
+    const fallbackMime = mimeMap[ext] || 'image/webp';
+
+    if (att.url.startsWith('/api/media/')) {
+      const fname = att.url.slice('/api/media/'.length).split('?')[0];
+      const filePath = resolveMediaFilePath(fname);
+      if (filePath && fs.existsSync(filePath)) {
+        return {
+          mimeType: fallbackMime,
+          dataBase64: fs.readFileSync(filePath).toString('base64'),
+        };
+      }
+      const pgAsset = await getMediaAssetFromPostgres(fname);
+      if (pgAsset) {
+        return {
+          mimeType: pgAsset.mimeType || fallbackMime,
+          dataBase64: pgAsset.buffer.toString('base64'),
+        };
+      }
+      if (isSupabaseStorageConfigured()) {
+        const sbAsset = await downloadProductMediaFromSupabaseStorage(fname).catch(() => null);
+        if (sbAsset) {
+          return {
+            mimeType: sbAsset.mimeType || fallbackMime,
+            dataBase64: sbAsset.buffer.toString('base64'),
+          };
+        }
+      }
+      return null;
+    }
+
+    if (att.url.startsWith('/src/assets/')) {
+      const filePath = path.resolve(process.cwd(), att.url.replace(/^\/+/, ''));
+      if (filePath.startsWith(process.cwd() + path.sep) && fs.existsSync(filePath)) {
+        return {
+          mimeType: fallbackMime,
+          dataBase64: fs.readFileSync(filePath).toString('base64'),
+        };
+      }
+      return null;
+    }
+
+    if (isAllowedSupabaseStorageUrl(att.url)) {
+      const fname = extractMediaFilenameFromUrl(att.url);
+      if (fname) {
+        const localHit = resolveMediaFilePath(fname);
+        if (localHit && fs.existsSync(localHit)) {
+          return {
+            mimeType: fallbackMime,
+            dataBase64: fs.readFileSync(localHit).toString('base64'),
+          };
+        }
+      }
+      const storagePath = extractStoragePathFromUrl(att.url);
+      if (isSupabaseStorageConfigured() && storagePath) {
+        const sbAsset = await downloadProductMediaFromSupabaseStorage(storagePath).catch(() => null);
+        if (sbAsset) {
+          return {
+            mimeType: sbAsset.mimeType || fallbackMime,
+            dataBase64: sbAsset.buffer.toString('base64'),
+          };
+        }
+      }
+      const resp = await fetch(att.url, { signal: AbortSignal.timeout(8000) });
+      if (resp.ok) {
+        const arrBuf = await resp.arrayBuffer();
+        if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 25 * 1024 * 1024) {
+          return {
+            mimeType: resp.headers.get('content-type') || fallbackMime,
+            dataBase64: Buffer.from(arrBuf).toString('base64'),
+          };
+        }
+      }
+    }
+
+    return null;
   } catch {
     return null;
   }
@@ -413,7 +483,7 @@ export async function runAIConversationTurn(
 
       // Otherwise treat as external/uploaded/screenshot image -> run visual catalog verification
       const rawImg =
-        externalImages[externalCursor] || resolveLocalImageBase64(att) || undefined;
+        externalImages[externalCursor] || (await resolveLocalImageBase64(att)) || undefined;
       if (externalImages[externalCursor]) {
         externalCursor += 1;
       }
@@ -571,7 +641,7 @@ export async function runAIConversationTurn(
         }
       } else if (m.attachments && m.attachments.length > 0) {
         for (const att of m.attachments.filter((a) => a.type === 'image').slice(0, 10)) {
-          const localRaw = resolveLocalImageBase64(att);
+          const localRaw = await resolveLocalImageBase64(att);
           if (localRaw) {
             parts.unshift({
               inlineData: {

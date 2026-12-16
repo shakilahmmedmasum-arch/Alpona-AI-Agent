@@ -3,7 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel, Type, type Part } from '@google/genai';
 import type { Product, ProductImage } from '../shared/types.js';
-import { DATA_DIR, getStore, resolveMediaFilePath } from './store.js';
+import { DATA_DIR, getStore, resolveMediaFilePath, UPLOAD_DIR } from './store.js';
+import { getMediaAssetFromPostgres } from '../src/db/workspace.ts';
+import {
+  downloadProductMediaFromSupabaseStorage,
+  extractMediaFilenameFromUrl,
+  extractStoragePathFromUrl,
+  isAllowedSupabaseStorageUrl,
+  isSupabaseStorageConfigured,
+} from '../src/lib/supabase-storage.ts';
 
 interface EmbeddingRecord {
   sha256: string;
@@ -85,19 +93,77 @@ function getMimeTypeFromExt(filePath: string): string {
   return map[ext] || 'image/webp';
 }
 
-function resolveCatalogImagePath(url: string): { filename: string; filePath: string } | null {
+function cacheMediaBufferToDisk(filename: string, buf: Buffer): string | null {
+  if (!filename || !/^[a-zA-Z0-9_.-]+$/.test(filename) || buf.length === 0) return null;
+  try {
+    getStore();
+    const targetPath = path.resolve(UPLOAD_DIR, filename);
+    if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) return null;
+    fs.writeFileSync(targetPath, buf);
+    return targetPath;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCatalogImagePath(
+  url: string
+): Promise<{ filename: string; filePath: string } | null> {
   if (!url) return null;
   if (url.startsWith('/api/media/')) {
     const filename = url.slice('/api/media/'.length).split('?')[0];
+    if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return null;
     const filePath = resolveMediaFilePath(filename);
-    if (!filePath) return null;
-    return { filename, filePath };
+    if (filePath) return { filename, filePath };
+
+    const pgAsset = await getMediaAssetFromPostgres(filename);
+    if (pgAsset) {
+      const cached = cacheMediaBufferToDisk(filename, pgAsset.buffer);
+      if (cached) return { filename, filePath: cached };
+    }
+    if (isSupabaseStorageConfigured()) {
+      const sbAsset = await downloadProductMediaFromSupabaseStorage(filename).catch(() => null);
+      if (sbAsset) {
+        const cached = cacheMediaBufferToDisk(filename, sbAsset.buffer);
+        if (cached) return { filename, filePath: cached };
+      }
+    }
+    return null;
   }
   if (url.startsWith('/src/assets/')) {
     const cleanRel = url.replace(/^\/+/, '');
     const filePath = path.resolve(process.cwd(), cleanRel);
-    if (!fs.existsSync(filePath)) return null;
+    if (!filePath.startsWith(process.cwd() + path.sep) || !fs.existsSync(filePath)) return null;
     return { filename: cleanRel, filePath };
+  }
+  if (isAllowedSupabaseStorageUrl(url)) {
+    const storagePath = extractStoragePathFromUrl(url);
+    const filename = extractMediaFilenameFromUrl(url);
+    if (!filename) return null;
+
+    const existing = resolveMediaFilePath(filename);
+    if (existing) return { filename, filePath: existing };
+
+    if (isSupabaseStorageConfigured() && storagePath) {
+      const sbAsset = await downloadProductMediaFromSupabaseStorage(storagePath).catch(() => null);
+      if (sbAsset) {
+        const cached = cacheMediaBufferToDisk(filename, sbAsset.buffer);
+        if (cached) return { filename, filePath: cached };
+      }
+    }
+
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (resp.ok) {
+        const arrBuf = await resp.arrayBuffer();
+        if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 25 * 1024 * 1024) {
+          const cached = cacheMediaBufferToDisk(filename, Buffer.from(arrBuf));
+          if (cached) return { filename, filePath: cached };
+        }
+      }
+    } catch {
+      // Skip transient remote download error
+    }
   }
   return null;
 }
@@ -174,12 +240,12 @@ async function computeImageEmbedding(mimeType: string, dataBase64: string): Prom
   return res.embeddings?.[0]?.values || [];
 }
 
-function collectActiveCatalogImages(products: Product[]): CatalogImageCandidate[] {
+async function collectActiveCatalogImages(products: Product[]): Promise<CatalogImageCandidate[]> {
   const results: CatalogImageCandidate[] = [];
   for (const product of products) {
     if (!product.active) continue;
     for (const image of product.images) {
-      const resolved = resolveCatalogImagePath(image.url);
+      const resolved = await resolveCatalogImagePath(image.url);
       if (!resolved) continue;
       try {
         const buf = fs.readFileSync(resolved.filePath);
@@ -248,7 +314,7 @@ export function warmCatalogImageEmbeddings(): void {
   warmInFlight = (async () => {
     try {
       const db = getStore();
-      const candidates = collectActiveCatalogImages(db.products);
+      const candidates = await collectActiveCatalogImages(db.products);
       await ensureCatalogEmbeddings(candidates);
     } catch {
       // Non-fatal background warm-up
@@ -408,7 +474,7 @@ export async function verifyCustomerImagesAgainstCatalog(
   products: Product[]
 ): Promise<VerifiedCustomerImageResult[]> {
   if (images.length === 0) return [];
-  const candidates = collectActiveCatalogImages(products);
+  const candidates = await collectActiveCatalogImages(products);
   if (candidates.length === 0) {
     return images.map(() => ({
       matched: false,
