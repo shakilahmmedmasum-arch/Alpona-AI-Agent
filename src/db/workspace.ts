@@ -609,17 +609,20 @@ async function ensureSupabaseTablesIfNeeded(): Promise<void> {
       auth_user_id UUID UNIQUE,
       uid TEXT NOT NULL UNIQUE,
       email TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
       role TEXT NOT NULL DEFAULT 'agent',
+      password_hash TEXT DEFAULT '',
       created_at TIMESTAMP NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
     ALTER TABLE users
       ADD COLUMN IF NOT EXISTS auth_user_id UUID;
     ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS password_hash TEXT DEFAULT '';
+    ALTER TABLE users
       ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT NOW();
     ALTER TABLE users
-      DROP COLUMN IF EXISTS password_hash;
+      ALTER COLUMN password_hash DROP NOT NULL;
     CREATE TABLE IF NOT EXISTS categories (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
