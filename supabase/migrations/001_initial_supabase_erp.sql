@@ -1,19 +1,50 @@
--- Alpona AI Business ERP - Complete Supabase PostgreSQL + Auth + RLS + Storage Migration
--- Safe & Idempotent: Run this in Supabase SQL Editor. Does NOT delete existing data.
+-- Alpona AI Business ERP - Complete Idempotent Supabase Migration
+-- Supabase Auth (only password system) + Auth UID Link + Safe Admin Bootstrap + Strict RLS + Storage
+-- Safe to run in Supabase SQL Editor: NEVER deletes or overwrites Product, Customer, Order, or Image data.
 
 -- ============================================================================
--- 1. CORE TABLES
+-- 1. CORE TABLES (NO password_hash IN public.users)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS public.users (
   id SERIAL PRIMARY KEY,
+  auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
   uid TEXT NOT NULL UNIQUE,
   email TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'agent' CHECK (role IN ('admin', 'manager', 'agent')),
-  password_hash TEXT NOT NULL DEFAULT '',
-  created_at TIMESTAMP NOT NULL DEFAULT NOW()
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent upgrade path if public.users already existed from an earlier version
+ALTER TABLE public.users
+  ADD COLUMN IF NOT EXISTS auth_user_id UUID;
+
+ALTER TABLE public.users
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.users
+  DROP COLUMN IF EXISTS password_hash;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_auth_user_id_unique
+  ON public.users(auth_user_id)
+  WHERE auth_user_id IS NOT NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'users_auth_user_id_fkey'
+      AND conrelid = 'public.users'::regclass
+  ) THEN
+    ALTER TABLE public.users
+      ADD CONSTRAINT users_auth_user_id_fkey
+      FOREIGN KEY (auth_user_id) REFERENCES auth.users(id) ON DELETE CASCADE;
+  END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS public.categories (
   id TEXT PRIMARY KEY,
@@ -208,7 +239,7 @@ FOR EACH ROW
 EXECUTE FUNCTION public.enforce_max_100_product_images();
 
 -- ============================================================================
--- 3. SUPABASE AUTH ROLE HELPERS & ROW LEVEL SECURITY (RLS)
+-- 3. SUPABASE AUTH ROLE HELPERS (BOUND STRICTLY TO auth.uid())
 -- ============================================================================
 
 CREATE OR REPLACE FUNCTION public.current_erp_role()
@@ -220,8 +251,11 @@ SET search_path = public
 AS $$
   SELECT u.role
   FROM public.users u
-  WHERE u.uid = auth.uid()::text
-     OR lower(u.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+  WHERE auth.uid() IS NOT NULL
+    AND (
+      u.auth_user_id = auth.uid()
+      OR u.uid = auth.uid()::text
+    )
   ORDER BY CASE u.role WHEN 'admin' THEN 1 WHEN 'manager' THEN 2 ELSE 3 END
   LIMIT 1;
 $$;
@@ -256,6 +290,203 @@ AS $$
   SELECT coalesce(public.current_erp_role() IN ('admin', 'manager', 'agent'), FALSE);
 $$;
 
+CREATE OR REPLACE FUNCTION public.has_erp_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (SELECT 1 FROM public.users WHERE role = 'admin');
+$$;
+
+-- ============================================================================
+-- 4. ANTI-PRIVILEGE-ESCALATION & SAFE FIRST-ADMIN BOOTSTRAP
+-- ============================================================================
+
+-- Prevent non-admin callers from inserting elevated roles or changing roles/identity links
+CREATE OR REPLACE FUNCTION public.protect_user_role_escalation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  jwt_role TEXT := coalesce(current_setting('request.jwt.claim.role', true), '');
+  bootstrap_flag TEXT := coalesce(current_setting('app.allow_admin_bootstrap', true), '');
+BEGIN
+  -- Trusted backend/service/migration contexts and bootstrap RPC
+  IF jwt_role = 'service_role'
+     OR bootstrap_flag = 'true'
+     OR current_user IN ('postgres', 'supabase_admin', 'supabase_auth_admin') THEN
+    IF TG_OP = 'UPDATE' THEN
+      NEW.updated_at := NOW();
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.role <> 'agent' AND NOT public.is_erp_admin() THEN
+      RAISE EXCEPTION 'Unauthorized: Only an existing Admin can assign manager or admin roles.';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF (
+      NEW.role IS DISTINCT FROM OLD.role
+      OR NEW.auth_user_id IS DISTINCT FROM OLD.auth_user_id
+      OR NEW.uid IS DISTINCT FROM OLD.uid
+      OR lower(NEW.email) IS DISTINCT FROM lower(OLD.email)
+    ) AND NOT public.is_erp_admin() THEN
+      RAISE EXCEPTION 'Unauthorized: Only an Admin can modify user roles or identity links.';
+    END IF;
+    NEW.updated_at := NOW();
+    RETURN NEW;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_user_role_escalation ON public.users;
+CREATE TRIGGER trg_protect_user_role_escalation
+BEFORE INSERT OR UPDATE ON public.users
+FOR EACH ROW
+EXECUTE FUNCTION public.protect_user_role_escalation();
+
+-- Sync new Supabase Auth signups to public.users automatically.
+-- Always ignores client-editable user_metadata role claims.
+-- Only the very first confirmed auth user (when zero admins exist) is bootstrapped as admin;
+-- all subsequent signups default strictly to 'agent'.
+CREATE OR REPLACE FUNCTION public.handle_new_auth_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  admin_exists BOOLEAN;
+  is_confirmed BOOLEAN;
+  assigned_role TEXT;
+  clean_email TEXT;
+  clean_name TEXT;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('alpona_admin_bootstrap_lock'));
+
+  clean_email := lower(coalesce(NEW.email, ''));
+  IF clean_email = '' THEN
+    RETURN NEW;
+  END IF;
+
+  clean_name := coalesce(
+    NULLIF(trim(NEW.raw_user_meta_data ->> 'full_name'), ''),
+    NULLIF(trim(NEW.raw_user_meta_data ->> 'name'), ''),
+    split_part(clean_email, '@', 1),
+    'User'
+  );
+
+  SELECT EXISTS (SELECT 1 FROM public.users WHERE role = 'admin') INTO admin_exists;
+  is_confirmed := (NEW.email_confirmed_at IS NOT NULL OR NEW.confirmed_at IS NOT NULL);
+
+  IF NOT admin_exists AND is_confirmed THEN
+    assigned_role := 'admin';
+  ELSE
+    assigned_role := 'agent';
+  END IF;
+
+  PERFORM set_config('app.allow_admin_bootstrap', 'true', true);
+
+  INSERT INTO public.users (auth_user_id, uid, email, name, role)
+  VALUES (NEW.id, NEW.id::text, clean_email, clean_name, assigned_role)
+  ON CONFLICT (email) DO UPDATE SET
+    auth_user_id = EXCLUDED.auth_user_id,
+    uid = EXCLUDED.uid,
+    name = CASE
+      WHEN public.users.name = '' THEN EXCLUDED.name
+      ELSE public.users.name
+    END,
+    updated_at = NOW();
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+AFTER INSERT ON auth.users
+FOR EACH ROW
+EXECUTE FUNCTION public.handle_new_auth_user();
+
+-- Explicit one-time First Admin Bootstrap RPC (fails permanently once an admin exists)
+CREATE OR REPLACE FUNCTION public.bootstrap_first_admin()
+RETURNS public.users
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  caller_uid UUID := auth.uid();
+  caller_email TEXT;
+  caller_name TEXT;
+  caller_confirmed BOOLEAN := FALSE;
+  admin_exists BOOLEAN := FALSE;
+  result_row public.users;
+BEGIN
+  IF caller_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required to bootstrap initial admin.';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('alpona_admin_bootstrap_lock'));
+
+  SELECT EXISTS (SELECT 1 FROM public.users WHERE role = 'admin') INTO admin_exists;
+  IF admin_exists THEN
+    RAISE EXCEPTION 'An Admin already exists. Additional admins must be promoted by an existing Admin.';
+  END IF;
+
+  SELECT
+    lower(u.email),
+    coalesce(
+      NULLIF(trim(u.raw_user_meta_data ->> 'full_name'), ''),
+      NULLIF(trim(u.raw_user_meta_data ->> 'name'), ''),
+      split_part(u.email, '@', 1),
+      'Admin'
+    ),
+    (u.email_confirmed_at IS NOT NULL OR u.confirmed_at IS NOT NULL)
+  INTO caller_email, caller_name, caller_confirmed
+  FROM auth.users u
+  WHERE u.id = caller_uid;
+
+  IF caller_email IS NULL OR caller_email = '' THEN
+    RAISE EXCEPTION 'Authenticated Supabase user email not found.';
+  END IF;
+
+  IF NOT caller_confirmed THEN
+    RAISE EXCEPTION 'Verify your email address before claiming initial Admin access.';
+  END IF;
+
+  PERFORM set_config('app.allow_admin_bootstrap', 'true', true);
+
+  INSERT INTO public.users (auth_user_id, uid, email, name, role)
+  VALUES (caller_uid, caller_uid::text, caller_email, caller_name, 'admin')
+  ON CONFLICT (email) DO UPDATE SET
+    auth_user_id = caller_uid,
+    uid = caller_uid::text,
+    role = 'admin',
+    updated_at = NOW()
+  RETURNING * INTO result_row;
+
+  RETURN result_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.bootstrap_first_admin() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.bootstrap_first_admin() TO authenticated, service_role;
+
+-- ============================================================================
+-- 5. ROW LEVEL SECURITY (RLS) POLICIES FOR ADMIN, MANAGER & AGENT
+-- ============================================================================
+
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
@@ -268,21 +499,49 @@ ALTER TABLE public.conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.workspace_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.media_assets ENABLE ROW LEVEL SECURITY;
 
--- Users policies
+-- Users: Staff can view only their own profile; Admin can view and manage all users
 DROP POLICY IF EXISTS users_select_self_or_admin ON public.users;
 CREATE POLICY users_select_self_or_admin ON public.users
 FOR SELECT USING (
-  uid = auth.uid()::text
-  OR lower(email) = lower(coalesce(auth.jwt() ->> 'email', ''))
-  OR public.is_erp_admin()
+  auth.uid() IS NOT NULL
+  AND (
+    auth_user_id = auth.uid()
+    OR uid = auth.uid()::text
+    OR public.is_erp_admin()
+  )
 );
 
 DROP POLICY IF EXISTS users_manage_admin_only ON public.users;
-CREATE POLICY users_manage_admin_only ON public.users
-FOR ALL USING (public.is_erp_admin())
-WITH CHECK (public.is_erp_admin());
+DROP POLICY IF EXISTS users_insert_admin_only ON public.users;
+CREATE POLICY users_insert_admin_only ON public.users
+FOR INSERT WITH CHECK (public.is_erp_admin());
 
--- Categories policies
+DROP POLICY IF EXISTS users_update_self_or_admin ON public.users;
+CREATE POLICY users_update_self_or_admin ON public.users
+FOR UPDATE USING (
+  auth.uid() IS NOT NULL
+  AND (
+    auth_user_id = auth.uid()
+    OR uid = auth.uid()::text
+    OR public.is_erp_admin()
+  )
+)
+WITH CHECK (
+  auth.uid() IS NOT NULL
+  AND (
+    public.is_erp_admin()
+    OR (
+      (auth_user_id = auth.uid() OR uid = auth.uid()::text)
+      AND role = public.current_erp_role()
+    )
+  )
+);
+
+DROP POLICY IF EXISTS users_delete_admin_only ON public.users;
+CREATE POLICY users_delete_admin_only ON public.users
+FOR DELETE USING (public.is_erp_admin());
+
+-- Categories: Staff Read; Admin & Manager Write
 DROP POLICY IF EXISTS categories_staff_read ON public.categories;
 CREATE POLICY categories_staff_read ON public.categories
 FOR SELECT USING (public.is_erp_staff());
@@ -292,7 +551,7 @@ CREATE POLICY categories_manager_write ON public.categories
 FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
--- Products policies
+-- Products: Staff Read; Admin & Manager Write
 DROP POLICY IF EXISTS products_staff_read ON public.products;
 CREATE POLICY products_staff_read ON public.products
 FOR SELECT USING (public.is_erp_staff());
@@ -302,7 +561,7 @@ CREATE POLICY products_manager_write ON public.products
 FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
--- Product Images policies
+-- Product Images: Staff Read; Admin & Manager Write (1..100 enforced by trigger)
 DROP POLICY IF EXISTS product_images_staff_read ON public.product_images;
 CREATE POLICY product_images_staff_read ON public.product_images
 FOR SELECT USING (public.is_erp_staff());
@@ -312,7 +571,7 @@ CREATE POLICY product_images_manager_write ON public.product_images
 FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
--- Customers policies
+-- Customers: Staff Read; Admin & Manager Write
 DROP POLICY IF EXISTS customers_staff_read ON public.customers;
 CREATE POLICY customers_staff_read ON public.customers
 FOR SELECT USING (public.is_erp_staff());
@@ -322,7 +581,7 @@ CREATE POLICY customers_manager_write ON public.customers
 FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
--- Orders & Order Items policies
+-- Orders & Order Items: Staff Read; Admin & Manager Write
 DROP POLICY IF EXISTS orders_staff_read ON public.orders;
 CREATE POLICY orders_staff_read ON public.orders
 FOR SELECT USING (public.is_erp_staff());
@@ -341,7 +600,7 @@ CREATE POLICY order_items_manager_write ON public.order_items
 FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
--- Inventory Movements policies
+-- Inventory Movements: Staff Read; Admin & Manager Write
 DROP POLICY IF EXISTS inventory_movements_staff_read ON public.inventory_movements;
 CREATE POLICY inventory_movements_staff_read ON public.inventory_movements
 FOR SELECT USING (public.is_erp_staff());
@@ -351,18 +610,32 @@ CREATE POLICY inventory_movements_manager_write ON public.inventory_movements
 FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
--- Conversations policies
+-- Conversations: Staff Read/Insert/Update; Delete restricted to Admin only
 DROP POLICY IF EXISTS conversations_staff_rw ON public.conversations;
-CREATE POLICY conversations_staff_rw ON public.conversations
-FOR ALL USING (public.is_erp_staff())
+DROP POLICY IF EXISTS conversations_staff_select ON public.conversations;
+CREATE POLICY conversations_staff_select ON public.conversations
+FOR SELECT USING (public.is_erp_staff());
+
+DROP POLICY IF EXISTS conversations_staff_insert ON public.conversations;
+CREATE POLICY conversations_staff_insert ON public.conversations
+FOR INSERT WITH CHECK (public.is_erp_staff());
+
+DROP POLICY IF EXISTS conversations_staff_update ON public.conversations;
+CREATE POLICY conversations_staff_update ON public.conversations
+FOR UPDATE USING (public.is_erp_staff())
 WITH CHECK (public.is_erp_staff());
 
--- Workspace state & media assets policies
+DROP POLICY IF EXISTS conversations_admin_delete ON public.conversations;
+CREATE POLICY conversations_admin_delete ON public.conversations
+FOR DELETE USING (public.is_erp_admin());
+
+-- Workspace State (contains Meta/WhatsApp tokens & AI config): Strictly Admin only
 DROP POLICY IF EXISTS workspace_state_admin_only ON public.workspace_state;
 CREATE POLICY workspace_state_admin_only ON public.workspace_state
 FOR ALL USING (public.is_erp_admin())
 WITH CHECK (public.is_erp_admin());
 
+-- Media Assets backup table: Staff Read; Admin & Manager Write
 DROP POLICY IF EXISTS media_assets_staff_read ON public.media_assets;
 CREATE POLICY media_assets_staff_read ON public.media_assets
 FOR SELECT USING (public.is_erp_staff());
@@ -373,8 +646,10 @@ FOR ALL USING (public.is_erp_manager_or_admin())
 WITH CHECK (public.is_erp_manager_or_admin());
 
 -- ============================================================================
--- 4. SUPABASE STORAGE BUCKET & STORAGE RLS POLICIES (product-images)
+-- 6. SUPABASE STORAGE BUCKET & STORAGE RLS POLICIES (product-images)
 -- ============================================================================
+-- Public Read so product photos render across ERP UI, WhatsApp & Messenger.
+-- Upload (INSERT), Update (UPDATE) and Delete (DELETE) strictly require authenticated Admin or Manager.
 
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
@@ -410,6 +685,7 @@ DROP POLICY IF EXISTS "Admin or Manager upload product images" ON storage.object
 CREATE POLICY "Admin or Manager upload product images" ON storage.objects
 FOR INSERT WITH CHECK (
   bucket_id = 'product-images'
+  AND auth.role() = 'authenticated'
   AND public.is_erp_manager_or_admin()
 );
 
@@ -417,10 +693,12 @@ DROP POLICY IF EXISTS "Admin or Manager update product images" ON storage.object
 CREATE POLICY "Admin or Manager update product images" ON storage.objects
 FOR UPDATE USING (
   bucket_id = 'product-images'
+  AND auth.role() = 'authenticated'
   AND public.is_erp_manager_or_admin()
 )
 WITH CHECK (
   bucket_id = 'product-images'
+  AND auth.role() = 'authenticated'
   AND public.is_erp_manager_or_admin()
 );
 
@@ -428,13 +706,24 @@ DROP POLICY IF EXISTS "Admin or Manager delete product images" ON storage.object
 CREATE POLICY "Admin or Manager delete product images" ON storage.objects
 FOR DELETE USING (
   bucket_id = 'product-images'
+  AND auth.role() = 'authenticated'
   AND public.is_erp_manager_or_admin()
 );
 
 -- ============================================================================
--- 5. NON-DESTRUCTIVE BACKFILL FROM EXISTING JSONB DATA (IF PRESENT)
+-- 7. NON-DESTRUCTIVE IDEMPOTENT BACKFILL (PRESERVES ALL EXISTING DATA)
 -- ============================================================================
 
+-- Link existing public.users rows to auth.users(id) where auth_user_id is still NULL
+UPDATE public.users u
+SET auth_user_id = a.id,
+    uid = a.id::text,
+    updated_at = NOW()
+FROM auth.users a
+WHERE u.auth_user_id IS NULL
+  AND (u.uid = a.id::text OR lower(u.email) = lower(a.email));
+
+-- Backfill categories without overwriting existing category records
 INSERT INTO public.categories (id, name, slug, description)
 SELECT DISTINCT
   'cat_' || md5(trim(p.category)),
@@ -450,3 +739,118 @@ SET category_id = c.id
 FROM public.categories c
 WHERE p.category_id IS NULL
   AND trim(p.category) = c.name;
+
+-- Backfill product_images from existing products.images JSONB (max 100 per product, never deletes existing)
+INSERT INTO public.product_images (
+  id,
+  product_id,
+  storage_bucket,
+  storage_path,
+  url,
+  design_code,
+  color_name,
+  caption,
+  sort_order
+)
+SELECT
+  p.id || '::' || coalesce(NULLIF(elem.value ->> 'id', ''), (elem.ordinality - 1)::text),
+  p.id,
+  'product-images',
+  CASE
+    WHEN (elem.value ->> 'url') LIKE '%/storage/v1/object/public/product-images/%'
+      THEN split_part(split_part(elem.value ->> 'url', '/storage/v1/object/public/product-images/', 2), '?', 1)
+    WHEN (elem.value ->> 'url') LIKE '/api/media/%'
+      THEN 'catalog/' || split_part(substr(elem.value ->> 'url', 12), '?', 1)
+    ELSE ''
+  END,
+  coalesce(elem.value ->> 'url', ''),
+  coalesce(elem.value ->> 'designCode', 'D-' || elem.ordinality::text),
+  coalesce(elem.value ->> 'colorName', ''),
+  coalesce(elem.value ->> 'caption', ''),
+  (elem.ordinality - 1)::integer
+FROM public.products p
+CROSS JOIN LATERAL jsonb_array_elements(
+  CASE WHEN jsonb_typeof(p.images) = 'array' THEN p.images ELSE '[]'::jsonb END
+) WITH ORDINALITY AS elem(value, ordinality)
+WHERE elem.ordinality <= 100
+  AND coalesce(elem.value ->> 'url', '') <> ''
+ON CONFLICT (id) DO NOTHING;
+
+-- Backfill customers from existing orders without overwriting existing records
+INSERT INTO public.customers (
+  id,
+  name,
+  phone,
+  address,
+  delivery_zone,
+  platform,
+  total_orders,
+  total_spent,
+  created_at,
+  updated_at
+)
+SELECT
+  'cust_' || substr(md5(phone_key), 1, 14),
+  max_name,
+  phone_key,
+  max_address,
+  max_zone,
+  max_platform,
+  ord_count,
+  spent_sum,
+  min_created,
+  max_updated
+FROM (
+  SELECT
+    coalesce(NULLIF(trim(o.customer_phone), ''), 'conv_' || coalesce(NULLIF(o.conversation_id, ''), o.id)) AS phone_key,
+    MAX(o.customer_name) AS max_name,
+    MAX(o.customer_address) AS max_address,
+    MAX(o.delivery_zone) AS max_zone,
+    MAX(o.source_platform) AS max_platform,
+    COUNT(*)::integer AS ord_count,
+    COALESCE(SUM(CASE WHEN o.status <> 'Cancelled' THEN o.total_amount ELSE 0 END), 0)::integer AS spent_sum,
+    MIN(o.created_at) AS min_created,
+    MAX(o.updated_at) AS max_updated
+  FROM public.orders o
+  GROUP BY 1
+) agg
+ON CONFLICT (phone) DO NOTHING;
+
+UPDATE public.orders o
+SET customer_id = c.id
+FROM public.customers c
+WHERE o.customer_id IS NULL
+  AND c.phone = coalesce(NULLIF(trim(o.customer_phone), ''), 'conv_' || coalesce(NULLIF(o.conversation_id, ''), o.id));
+
+-- Backfill order_items from existing orders.items JSONB without overwriting
+INSERT INTO public.order_items (
+  id,
+  order_id,
+  product_id,
+  product_name,
+  sku,
+  selected_design_ids,
+  selected_design_labels,
+  quantity,
+  unit_price,
+  subtotal,
+  created_at
+)
+SELECT
+  o.id || '::item_' || (elem.ordinality - 1)::text,
+  o.id,
+  p.id,
+  coalesce(elem.value ->> 'productName', 'পণ্য'),
+  coalesce(elem.value ->> 'sku', 'SKU'),
+  coalesce(elem.value -> 'selectedDesignIds', '[]'::jsonb),
+  coalesce(elem.value -> 'selectedDesignLabels', '[]'::jsonb),
+  GREATEST(1, coalesce((elem.value ->> 'quantity')::integer, 1)),
+  GREATEST(0, coalesce((elem.value ->> 'unitPrice')::integer, 0)),
+  GREATEST(0, coalesce((elem.value ->> 'subtotal')::integer, 0)),
+  o.created_at
+FROM public.orders o
+CROSS JOIN LATERAL jsonb_array_elements(
+  CASE WHEN jsonb_typeof(o.items) = 'array' THEN o.items ELSE '[]'::jsonb END
+) WITH ORDINALITY AS elem(value, ordinality)
+LEFT JOIN public.products p ON p.id = (elem.value ->> 'productId')
+ON CONFLICT (id) DO NOTHING;

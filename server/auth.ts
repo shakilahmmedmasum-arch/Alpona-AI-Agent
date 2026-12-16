@@ -113,7 +113,7 @@ export async function requireAuth(
 
   // 1. Primary: Verify Supabase JWT access token when Supabase Auth is configured
   if (token.split('.').length === 3 && isSupabaseAuthConfigured()) {
-    let verified: { uid: string; email: string; name?: string } | null = null;
+    let verified: { uid: string; email: string; name?: string; emailConfirmed: boolean } | null = null;
     try {
       verified = await verifySupabaseAccessToken(token);
     } catch (error) {
@@ -128,7 +128,12 @@ export async function requireAuth(
     }
 
     try {
-      const syncedUser = await upsertExternalAuthUser(verified.uid, verified.email, verified.name);
+      const syncedUser = await upsertExternalAuthUser(
+        verified.uid,
+        verified.email,
+        verified.name,
+        verified.emailConfirmed
+      );
       req.user = {
         userId: syncedUser.id,
         uid: syncedUser.uid,

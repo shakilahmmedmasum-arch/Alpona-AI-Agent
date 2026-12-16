@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { desc, eq, inArray, notInArray } from 'drizzle-orm';
+import { desc, eq, inArray, notInArray, or } from 'drizzle-orm';
 import { db, pool } from './index.ts';
 import {
   categories,
@@ -22,7 +22,7 @@ import {
 } from '../lib/supabase-storage.ts';
 
 const WORKSPACE_ROW_ID = 'default';
-const OWNER_EMAIL = 'shakilahmmedmasum@gmail.com';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let sqlHydrated = false;
 let hydrationInFlight: Promise<void> | null = null;
@@ -388,25 +388,31 @@ async function syncNormalizedCatalogAndOrders(
 export async function upsertExternalAuthUser(
   uid: string,
   email: string,
-  displayName?: string
+  displayName?: string,
+  emailConfirmed = true
 ): Promise<UserPublic & { uid: string }> {
   const cleanEmail = email.trim().toLowerCase();
-  const cleanName = displayName?.trim() || cleanEmail.split('@')[0] || 'Admin';
+  const cleanName = displayName?.trim() || cleanEmail.split('@')[0] || 'User';
+  const authUserId = UUID_RE.test(uid) ? uid : null;
 
   if (!isSqlConfigured()) {
     const store = getStore();
+    const adminExists = store.users.some((u) => u.role === 'admin');
     let existing = store.users.find((u) => u.email === cleanEmail || u.id === uid);
     if (!existing) {
-      const isOwner = store.users.length === 0 || cleanEmail === OWNER_EMAIL;
+      const nextRole: UserRole = !adminExists && emailConfirmed ? 'admin' : 'agent';
       existing = {
         id: uid,
         name: cleanName,
         email: cleanEmail,
         passwordHash: '',
-        role: isOwner ? 'admin' : 'manager',
+        role: nextRole,
         createdAt: new Date().toISOString(),
       };
       store.users.push(existing);
+      saveStore(store);
+    } else if (!adminExists && emailConfirmed && existing.role !== 'admin') {
+      existing.role = 'admin';
       saveStore(store);
     }
     return {
@@ -420,35 +426,68 @@ export async function upsertExternalAuthUser(
   }
 
   try {
-    const existingRows = await db.select().from(users).limit(2);
-    const matchedByEmail = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, cleanEmail))
-      .limit(1);
+    const [existingAdmins, matchedUsers] = await Promise.all([
+      db.select({ id: users.id }).from(users).where(eq(users.role, 'admin')).limit(1),
+      db
+        .select()
+        .from(users)
+        .where(
+          authUserId
+            ? or(eq(users.authUserId, authUserId), eq(users.uid, uid), eq(users.email, cleanEmail))
+            : or(eq(users.uid, uid), eq(users.email, cleanEmail))
+        )
+        .limit(1),
+    ]);
 
-    const existing = matchedByEmail[0];
-    const defaultRole: UserRole =
-      existingRows.length === 0 || cleanEmail === OWNER_EMAIL ? 'admin' : 'manager';
-    const nextRole: UserRole =
-      existing?.role === 'admin' || existing?.role === 'manager' || existing?.role === 'agent'
-        ? existing.role
-        : defaultRole;
+    const adminExists = existingAdmins.length > 0;
+    const existing = matchedUsers[0];
 
+    if (existing) {
+      const preservedRole: UserRole =
+        existing.role === 'admin' || existing.role === 'manager' || existing.role === 'agent'
+          ? existing.role
+          : 'agent';
+      const nextRole: UserRole = !adminExists && emailConfirmed ? 'admin' : preservedRole;
+      const updated = await db
+        .update(users)
+        .set({
+          authUserId: authUserId ?? existing.authUserId,
+          uid,
+          email: cleanEmail,
+          name: existing.name || cleanName,
+          role: nextRole,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, existing.id))
+        .returning();
+      const row = updated[0];
+      return {
+        id: String(row.id),
+        uid: row.uid,
+        name: row.name,
+        email: row.email,
+        role: (row.role as UserRole) || 'agent',
+        createdAt: row.createdAt.toISOString(),
+      };
+    }
+
+    const initialRole: UserRole = !adminExists && emailConfirmed ? 'admin' : 'agent';
     const upserted = await db
       .insert(users)
       .values({
+        authUserId,
         uid,
         email: cleanEmail,
         name: cleanName,
-        role: nextRole,
-        passwordHash: existing?.passwordHash || '',
+        role: initialRole,
       })
       .onConflictDoUpdate({
-        target: users.uid,
+        target: users.email,
         set: {
-          email: cleanEmail,
+          authUserId,
+          uid,
           name: cleanName,
+          updatedAt: new Date(),
         },
       })
       .returning();
@@ -459,7 +498,7 @@ export async function upsertExternalAuthUser(
       uid: row.uid,
       name: row.name,
       email: row.email,
-      role: (row.role as UserRole) || 'admin',
+      role: (row.role as UserRole) || 'agent',
       createdAt: row.createdAt.toISOString(),
     };
   } catch (error) {
@@ -493,62 +532,35 @@ export async function listSqlUsers(): Promise<UserPublic[]> {
   }
 }
 
-export async function createLocalSqlUser(input: {
+export async function upsertManagedSqlUser(input: {
+  authUserId?: string | null;
   uid: string;
   name: string;
   email: string;
-  passwordHash: string;
   role: UserRole;
-}): Promise<UserPublic> {
-  try {
-    const inserted = await db
-      .insert(users)
-      .values({
-        uid: input.uid,
-        name: input.name.trim(),
-        email: input.email.trim().toLowerCase(),
-        passwordHash: input.passwordHash,
-        role: input.role,
-      })
-      .returning();
-    const row = inserted[0];
-    return {
-      id: String(row.id),
-      name: row.name,
-      email: row.email,
-      role: (row.role as UserRole) || 'agent',
-      createdAt: row.createdAt.toISOString(),
-    };
-  } catch (error) {
-    console.error('Failed to create SQL user:', error);
-    throw new Error('Database operation failed. Please try again later.', { cause: error });
-  }
-}
-
-export async function claimOrCreateLocalAdminSqlUser(input: {
-  uid: string;
-  name: string;
-  email: string;
-  passwordHash: string;
 }): Promise<UserPublic> {
   try {
     const cleanEmail = input.email.trim().toLowerCase();
     const cleanName = input.name.trim();
+    const validAuthUserId =
+      input.authUserId && UUID_RE.test(input.authUserId) ? input.authUserId : null;
     const upserted = await db
       .insert(users)
       .values({
+        authUserId: validAuthUserId,
         uid: input.uid,
         name: cleanName,
         email: cleanEmail,
-        passwordHash: input.passwordHash,
-        role: 'admin',
+        role: input.role,
       })
       .onConflictDoUpdate({
         target: users.email,
         set: {
+          authUserId: validAuthUserId,
+          uid: input.uid,
           name: cleanName,
-          passwordHash: input.passwordHash,
-          role: 'admin',
+          role: input.role,
+          updatedAt: new Date(),
         },
       })
       .returning();
@@ -557,21 +569,30 @@ export async function claimOrCreateLocalAdminSqlUser(input: {
       id: String(row.id),
       name: row.name,
       email: row.email,
-      role: 'admin',
+      role: (row.role as UserRole) || 'agent',
       createdAt: row.createdAt.toISOString(),
     };
   } catch (error) {
-    console.error('Failed to claim admin SQL user:', error);
+    console.error('Failed to upsert managed SQL user:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
   }
 }
 
-export async function deleteSqlUserById(idStr: string): Promise<boolean> {
+export async function deleteSqlUserById(idStr: string): Promise<{
+  deleted: boolean;
+  uid?: string;
+  authUserId?: string | null;
+}> {
   const numId = Number(idStr);
-  if (!Number.isFinite(numId)) return false;
+  if (!Number.isFinite(numId)) return { deleted: false };
   try {
     const deleted = await db.delete(users).where(eq(users.id, numId)).returning();
-    return deleted.length > 0;
+    if (deleted.length === 0) return { deleted: false };
+    return {
+      deleted: true,
+      uid: deleted[0].uid,
+      authUserId: deleted[0].authUserId,
+    };
   } catch (error) {
     console.error('Failed to delete SQL user:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
@@ -585,13 +606,20 @@ async function ensureSupabaseTablesIfNeeded(): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
+      auth_user_id UUID UNIQUE,
       uid TEXT NOT NULL UNIQUE,
       email TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'agent',
-      password_hash TEXT NOT NULL DEFAULT '',
-      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS auth_user_id UUID;
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT NOW();
+    ALTER TABLE users
+      DROP COLUMN IF EXISTS password_hash;
     CREATE TABLE IF NOT EXISTS categories (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
@@ -859,7 +887,7 @@ export async function ensureSqlWorkspaceLoaded(): Promise<void> {
           id: String(u.id),
           name: u.name,
           email: u.email,
-          passwordHash: u.passwordHash,
+          passwordHash: '',
           role: (u.role as UserRole) || 'agent',
           createdAt: u.createdAt.toISOString(),
         }));

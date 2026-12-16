@@ -87,6 +87,7 @@ export async function verifySupabaseAccessToken(token: string): Promise<{
   uid: string;
   email: string;
   name?: string;
+  emailConfirmed: boolean;
 } | null> {
   const client = getSupabaseAdminClient();
   if (!client) return null;
@@ -101,9 +102,55 @@ export async function verifySupabaseAccessToken(token: string): Promise<{
       : typeof meta.name === 'string'
         ? meta.name
         : undefined;
+  const emailConfirmed = Boolean(
+    data.user.email_confirmed_at ||
+      (data.user as { confirmed_at?: string | null }).confirmed_at
+  );
   return {
     uid: data.user.id,
     email: data.user.email,
     name,
+    emailConfirmed,
   };
+}
+
+export async function createSupabaseAuthUser(input: {
+  email: string;
+  password: string;
+  name: string;
+}): Promise<{ id: string; email: string; name: string }> {
+  const service = getSupabaseServiceRoleClient();
+  if (!service) {
+    throw new Error('SUPABASE_SERVICE_ROLE_KEY সার্ভারে কনফিগার করা নেই।');
+  }
+  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanName = input.name.trim();
+  const { data, error } = await service.auth.admin.createUser({
+    email: cleanEmail,
+    password: input.password,
+    email_confirm: true,
+    user_metadata: {
+      full_name: cleanName,
+    },
+  });
+  if (error || !data.user) {
+    throw new Error(error?.message || 'Supabase Auth অ্যাকাউন্ট তৈরি করা যায়নি।');
+  }
+  return {
+    id: data.user.id,
+    email: (data.user.email || cleanEmail).toLowerCase(),
+    name: cleanName,
+  };
+}
+
+export async function deleteSupabaseAuthUser(authUserId: string): Promise<void> {
+  const service = getSupabaseServiceRoleClient();
+  if (!service) return;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(authUserId)) {
+    return;
+  }
+  const { error } = await service.auth.admin.deleteUser(authUserId);
+  if (error) {
+    console.warn('Supabase Auth deleteUser warning:', error.message);
+  }
 }

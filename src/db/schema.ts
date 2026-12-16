@@ -7,6 +7,7 @@ import {
   serial,
   text,
   timestamp,
+  uuid,
 } from 'drizzle-orm/pg-core';
 import type {
   AIBrainConfig,
@@ -38,12 +39,13 @@ export interface StoredIntegrationSecrets {
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
+  authUserId: uuid('auth_user_id').unique(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull().unique(),
   name: text('name').notNull(),
   role: text('role').notNull().default('agent'),
-  passwordHash: text('password_hash').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export const categories = pgTable('categories', {

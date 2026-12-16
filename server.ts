@@ -49,8 +49,6 @@ import {
   verifyMetaWebhookSignature,
 } from './server/metaService.js';
 import {
-  claimOrCreateLocalAdminSqlUser,
-  createLocalSqlUser,
   deleteMediaAssetFromPostgres,
   deleteSqlUserById,
   ensureSqlWorkspaceLoaded,
@@ -60,8 +58,15 @@ import {
   listSqlUsers,
   saveMediaAssetToPostgres,
   syncStoreToPostgres,
+  upsertManagedSqlUser,
 } from './src/db/workspace.ts';
-import { getPublicSupabaseConfig } from './src/lib/supabase-admin.ts';
+import {
+  createSupabaseAuthUser,
+  deleteSupabaseAuthUser,
+  getPublicSupabaseConfig,
+  isSupabaseAuthConfigured,
+  isSupabaseServiceRoleConfigured,
+} from './src/lib/supabase-admin.ts';
 import {
   deleteProductMediaFromSupabaseStorage,
   downloadProductMediaFromSupabaseStorage,
@@ -221,6 +226,13 @@ app.get('/api/auth/status', (_req, res) => {
 });
 
 app.post('/api/auth/setup', async (req, res) => {
+  if (isSupabaseAuthConfigured()) {
+    res.status(409).json({
+      error: 'Supabase Auth সক্রিয় আছে। Supabase Sign Up ব্যবহার করে প্রথম অ্যাডমিন অ্যাকাউন্ট তৈরি করুন।',
+    });
+    return;
+  }
+
   const db = getStore();
   const hasPasswordUser = db.users.some((u) => Boolean(u.passwordHash && u.passwordHash.includes(':')));
   if (hasPasswordUser || isEnvPasscodeConfigured()) {
@@ -258,11 +270,11 @@ app.post('/api/auth/setup', async (req, res) => {
 
     let publicUser = toPublicUser(user);
     if (isSqlConfigured()) {
-      const claimed = await claimOrCreateLocalAdminSqlUser({
+      const claimed = await upsertManagedSqlUser({
         uid: user.id,
         name: user.name,
         email: user.email,
-        passwordHash: pwHash,
+        role: 'admin',
       });
       user.id = claimed.id;
       saveStore(db);
@@ -299,6 +311,13 @@ app.post('/api/auth/login', (req, res) => {
         };
     const token = signSessionToken(publicUser);
     res.json({ token, user: publicUser });
+    return;
+  }
+
+  if (isSupabaseAuthConfigured()) {
+    res.status(400).json({
+      error: 'Supabase Auth সক্রিয় রয়েছে। অনুগ্রহ করে Supabase ইমেইল/পাসওয়ার্ড বা Google দিয়ে সাইন ইন করুন।',
+    });
     return;
   }
 
@@ -347,26 +366,68 @@ app.post('/api/users', requireAuth, requireRole('admin'), async (req, res) => {
     res.status(400).json({ error: 'সঠিক নাম, ইমেইল ও কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।' });
     return;
   }
+  const cleanEmail = email.trim().toLowerCase();
   const validRole: UserRole = role === 'admin' || role === 'manager' || role === 'agent' ? role : 'agent';
   const db = getStore();
-  if (db.users.some((u) => u.email === email.trim().toLowerCase())) {
+  if (db.users.some((u) => u.email === cleanEmail)) {
     res.status(409).json({ error: 'এই ইমেইল দিয়ে ইতোমধ্যে অ্যাকাউন্ট রয়েছে।' });
     return;
   }
+
   try {
+    if (isSupabaseAuthConfigured()) {
+      if (!isSupabaseServiceRoleConfigured()) {
+        res.status(400).json({
+          error: 'Supabase Auth-এ নতুন সদস্য তৈরি করতে SUPABASE_SERVICE_ROLE_KEY কনফিগার করুন অথবা সদস্যকে নিজে Sign Up করতে বলুন।',
+        });
+        return;
+      }
+
+      const sbUser = await createSupabaseAuthUser({
+        email: cleanEmail,
+        password,
+        name,
+      });
+
+      const localUser = createUserRecord({
+        name: sbUser.name,
+        email: sbUser.email,
+        passwordHash: '',
+        role: validRole,
+      });
+
+      if (isSqlConfigured()) {
+        const created = await upsertManagedSqlUser({
+          authUserId: sbUser.id,
+          uid: sbUser.id,
+          name: sbUser.name,
+          email: sbUser.email,
+          role: validRole,
+        });
+        localUser.id = created.id;
+        saveStore(db);
+        res.status(201).json({ user: created });
+        return;
+      }
+
+      localUser.id = sbUser.id;
+      saveStore(db);
+      res.status(201).json({ user: toPublicUser(localUser) });
+      return;
+    }
+
     const pwHash = hashPassword(password);
     const user = createUserRecord({
       name,
-      email,
+      email: cleanEmail,
       passwordHash: pwHash,
       role: validRole,
     });
     if (isSqlConfigured()) {
-      const created = await createLocalSqlUser({
+      const created = await upsertManagedSqlUser({
         uid: user.id,
         name: user.name,
         email: user.email,
-        passwordHash: pwHash,
         role: validRole,
       });
       user.id = created.id;
@@ -388,12 +449,19 @@ app.delete('/api/users/:id', requireAuth, requireRole('admin'), async (req: Auth
   }
   try {
     if (isSqlConfigured()) {
-      const deleted = await deleteSqlUserById(targetId);
-      if (!deleted) {
+      const result = await deleteSqlUserById(targetId);
+      if (!result.deleted) {
         res.status(404).json({ error: 'ব্যবহারকারী পাওয়া যায়নি।' });
         return;
       }
+      const authTarget = result.authUserId || result.uid;
+      if (authTarget && isSupabaseServiceRoleConfigured()) {
+        await deleteSupabaseAuthUser(authTarget);
+      }
+    } else if (isSupabaseServiceRoleConfigured()) {
+      await deleteSupabaseAuthUser(targetId);
     }
+
     const db = getStore();
     const idx = db.users.findIndex((u) => u.id === targetId);
     if (idx !== -1) {
