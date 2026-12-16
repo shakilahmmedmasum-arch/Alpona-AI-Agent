@@ -1,0 +1,6 @@
+{
+  "name": "Alpona AI Business",
+  "description": "পাইকারি থ্রি-পিস ব্যবসার জন্য এআই চালিত সম্পূর্ণ বিজনেস অটোমেশন ও অর্ডার ম্যানেজমেন্ট প্ল্যাটফর্ম।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

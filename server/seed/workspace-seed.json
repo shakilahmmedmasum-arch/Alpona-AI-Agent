@@ -1,0 +1,410 @@
+{
+  "version": 1,
+  "revision": 13,
+  "exportedAt": "2026-12-14T16:56:06.179Z",
+  "products": [
+    {
+      "id": "prod_70cbd9b4-f",
+      "sku": "ALP-ZM-101",
+      "name": "ডিজিটাল জমজম এ গ্রেড থ্রিপিস (ZumZum A Grade)",
+      "category": "Digital Print",
+      "wholesalePrice": 500,
+      "minOrderQty": 10,
+      "stock": 1000,
+      "fabric": "পিউর সূতি কাপড়। ১০০% কোয়ালিটিফুল ফেব্রিক্স",
+      "quality": "এ গ্রেডের সূতির সর্বোচ্চ হাই কোয়ালিটি মাল এগুলো",
+      "designDetails": "100+ কালার ও ডিজাইন থেকে চয়েস করে 10 পিছ নিয়ে ব্যবসা করতে পারবেন।",
+      "colorInfo": "১০০+ কালার ডিজাইন থেকে চয়েস করে নিতে পারবেন । ১০০% রং কস গ্যারান্টি।",
+      "offerInfo": "বর্তমানে সব জায়গাতেই এগুলো 600 করে পাইকারি। আমাদের অফার ক্যাম্পেইনে 10 পিছ 5000 । সামনে আমাদের ও দাম বাড়বে তাই এখনই সুযোগ ব্যবসা করার",
+      "deliveryInfo": "ঢাকা ও ঢাকার বাহিরের ডেলিভারি চার্জ একই আসে আমাদের কারন আমরা ঢাকার বাইরে থেকে প্রোডাক্ট পাঠাই। এটা নরসিংদী বাবুরহাট, মাধবদী । তাই আমাদের সর্বোনিম্ন চার্জ 250 টাকা 10 টার জন্য। আর যদি অফিস ডেলিভারি নেন ,মানে হলো আপনি যদি কুরিয়ার অফিস থেকে গিয়ে নিয়ে আসেন তাহলে 10 পিছে 190 টাকা । 2 ক্ষেত্রেই 10 পিছনের পর পরবর্তী প্রতি পিছে 10 টাকা করে যোগ হবে।",
+      "description": "ডিজিটাল জমজম এ গ্রেড এগুলো। ওড়না 5 হাত, সেলোয়ার 2.5 গজ, বডি লং 47\" হবে । যতো মোটা হোক আর যতো লম্বা হোক সবার হবে এগুলো। একদম ফ্রি সাইজের মাল এগুলো",
+      "active": true,
+      "images": [
+        {
+          "id": "img_1797264687429_0_b6s5",
+          "url": "/api/media/media_1797264687336_d2a6130c.webp",
+          "designCode": "DES-1",
+          "colorName": "",
+          "caption": "1000158186",
+          "order": 0
+        },
+        {
+          "id": "img_1797264687430_1_jjn1",
+          "url": "/api/media/media_1797264687339_229d5fbc.webp",
+          "designCode": "DES-2",
+          "colorName": "",
+          "caption": "1000158183",
+          "order": 1
+        },
+        {
+          "id": "img_1797264687430_2_zj6a",
+          "url": "/api/media/media_1797264687343_82891c73.webp",
+          "designCode": "DES-3",
+          "colorName": "",
+          "caption": "1000158184",
+          "order": 2
+        },
+        {
+          "id": "img_1797264687430_3_uxb1",
+          "url": "/api/media/media_1797264687345_6b88db79.webp",
+          "designCode": "DES-4",
+          "colorName": "",
+          "caption": "1000158185",
+          "order": 3
+        },
+        {
+          "id": "img_1797264687680_4_7u55",
+          "url": "/api/media/media_1797264687707_769cb972.webp",
+          "designCode": "DES-5",
+          "colorName": "",
+          "caption": "1000158182",
+          "order": 4
+        },
+        {
+          "id": "img_1797264687680_5_6dfi",
+          "url": "/api/media/media_1797264687708_f0e7fe64.webp",
+          "designCode": "DES-6",
+          "colorName": "",
+          "caption": "1000158181",
+          "order": 5
+        },
+        {
+          "id": "img_1797264687680_6_7w74",
+          "url": "/api/media/media_1797264687711_8f033710.webp",
+          "designCode": "DES-7",
+          "colorName": "",
+          "caption": "1000158180",
+          "order": 6
+        },
+        {
+          "id": "img_1797264687680_7_v8sw",
+          "url": "/api/media/media_1797264687718_70836372.webp",
+          "designCode": "DES-8",
+          "colorName": "",
+          "caption": "1000158179",
+          "order": 7
+        },
+        {
+          "id": "img_1797264715652_8_6n7b",
+          "url": "/api/media/media_1797264715669_64633719.webp",
+          "designCode": "DES-9",
+          "colorName": "",
+          "caption": "1000158178",
+          "order": 8
+        },
+        {
+          "id": "img_1797264715653_9_uyhy",
+          "url": "/api/media/media_1797264715670_8dc03d65.webp",
+          "designCode": "DES-10",
+          "colorName": "",
+          "caption": "1000158177",
+          "order": 9
+        },
+        {
+          "id": "img_1797264715653_10_zpul",
+          "url": "/api/media/media_1797264715671_aad125fc.webp",
+          "designCode": "DES-11",
+          "colorName": "",
+          "caption": "1000158176",
+          "order": 10
+        },
+        {
+          "id": "img_1797264715653_11_x4ly",
+          "url": "/api/media/media_1797264715671_6f15d69e.webp",
+          "designCode": "DES-12",
+          "colorName": "",
+          "caption": "1000158175",
+          "order": 11
+        },
+        {
+          "id": "img_1797264716322_12_ptz0",
+          "url": "/api/media/media_1797264716311_9f30267b.webp",
+          "designCode": "DES-13",
+          "colorName": "",
+          "caption": "1000158190",
+          "order": 12
+        },
+        {
+          "id": "img_1797264716322_13_apas",
+          "url": "/api/media/media_1797264716312_7392077f.webp",
+          "designCode": "DES-14",
+          "colorName": "",
+          "caption": "1000158189",
+          "order": 13
+        },
+        {
+          "id": "img_1797264716322_14_lknk",
+          "url": "/api/media/media_1797264716312_c5afccba.webp",
+          "designCode": "DES-15",
+          "colorName": "",
+          "caption": "1000158187",
+          "order": 14
+        },
+        {
+          "id": "img_1797264716322_15_hlmn",
+          "url": "/api/media/media_1797264716314_86df0d37.webp",
+          "designCode": "DES-16",
+          "colorName": "",
+          "caption": "1000158188",
+          "order": 15
+        },
+        {
+          "id": "img_1797264716668_16_tj8u",
+          "url": "/api/media/media_1797264716637_d1e5110f.webp",
+          "designCode": "DES-17",
+          "colorName": "",
+          "caption": "1000158174",
+          "order": 16
+        },
+        {
+          "id": "img_1797264716668_17_kwe6",
+          "url": "/api/media/media_1797264716637_dbfbe62a.webp",
+          "designCode": "DES-18",
+          "colorName": "",
+          "caption": "1000158173",
+          "order": 17
+        },
+        {
+          "id": "img_1797264716668_18_ii92",
+          "url": "/api/media/media_1797264716638_c67e31a3.webp",
+          "designCode": "DES-19",
+          "colorName": "",
+          "caption": "1000158172",
+          "order": 18
+        },
+        {
+          "id": "img_1797264716668_19_hr7o",
+          "url": "/api/media/media_1797264716639_a52f7ead.webp",
+          "designCode": "DES-20",
+          "colorName": "",
+          "caption": "1000158171",
+          "order": 19
+        },
+        {
+          "id": "img_1797264716933_20_pfv4",
+          "url": "/api/media/media_1797264716676_91c58550.webp",
+          "designCode": "DES-21",
+          "colorName": "",
+          "caption": "1000158170",
+          "order": 20
+        },
+        {
+          "id": "img_1797264716933_21_4utg",
+          "url": "/api/media/media_1797264716677_ae9dc1d3.webp",
+          "designCode": "DES-22",
+          "colorName": "",
+          "caption": "1000158169",
+          "order": 21
+        },
+        {
+          "id": "img_1797264716933_22_ghf7",
+          "url": "/api/media/media_1797264716678_8e079219.webp",
+          "designCode": "DES-23",
+          "colorName": "",
+          "caption": "1000158167",
+          "order": 22
+        },
+        {
+          "id": "img_1797264716933_23_okr5",
+          "url": "/api/media/media_1797264716679_a7bb808c.webp",
+          "designCode": "DES-24",
+          "colorName": "",
+          "caption": "1000158166",
+          "order": 23
+        },
+        {
+          "id": "img_1797264719825_24_2ekz",
+          "url": "/api/media/media_1797264719831_131b77d8.webp",
+          "designCode": "DES-25",
+          "colorName": "",
+          "caption": "1000158165",
+          "order": 24
+        },
+        {
+          "id": "img_1797264719825_25_ne0k",
+          "url": "/api/media/media_1797264719832_318611cf.webp",
+          "designCode": "DES-26",
+          "colorName": "",
+          "caption": "1000158164",
+          "order": 25
+        },
+        {
+          "id": "img_1797264719825_26_y7zw",
+          "url": "/api/media/media_1797264719833_a465cebf.webp",
+          "designCode": "DES-27",
+          "colorName": "",
+          "caption": "1000158163",
+          "order": 26
+        },
+        {
+          "id": "img_1797264719825_27_id7x",
+          "url": "/api/media/media_1797264719833_171175c1.webp",
+          "designCode": "DES-28",
+          "colorName": "",
+          "caption": "1000158162",
+          "order": 27
+        },
+        {
+          "id": "img_1797264719974_28_0co8",
+          "url": "/api/media/media_1797264720015_2b7f1336.webp",
+          "designCode": "DES-29",
+          "colorName": "",
+          "caption": "1000158161",
+          "order": 28
+        },
+        {
+          "id": "img_1797264719974_29_xsmp",
+          "url": "/api/media/media_1797264720016_064e6f87.webp",
+          "designCode": "DES-30",
+          "colorName": "",
+          "caption": "1000158159",
+          "order": 29
+        },
+        {
+          "id": "img_1797264719974_30_8vbt",
+          "url": "/api/media/media_1797264720017_ad45f35e.webp",
+          "designCode": "DES-31",
+          "colorName": "",
+          "caption": "1000158158",
+          "order": 30
+        },
+        {
+          "id": "img_1797264719974_31_fcfh",
+          "url": "/api/media/media_1797264720017_c7d4b969.webp",
+          "designCode": "DES-32",
+          "colorName": "",
+          "caption": "1000158157",
+          "order": 31
+        },
+        {
+          "id": "img_1797264720191_32_338i",
+          "url": "/api/media/media_1797264720218_e0756668.webp",
+          "designCode": "DES-33",
+          "colorName": "",
+          "caption": "1000158156",
+          "order": 32
+        },
+        {
+          "id": "img_1797264720191_33_38sh",
+          "url": "/api/media/media_1797264720219_eff28ab9.webp",
+          "designCode": "DES-34",
+          "colorName": "",
+          "caption": "1000158155",
+          "order": 33
+        },
+        {
+          "id": "img_1797264720191_34_b2vc",
+          "url": "/api/media/media_1797264720220_dd1c431c.webp",
+          "designCode": "DES-35",
+          "colorName": "",
+          "caption": "1000158154",
+          "order": 34
+        },
+        {
+          "id": "img_1797264720191_35_qjj3",
+          "url": "/api/media/media_1797264720232_e3127a92.webp",
+          "designCode": "DES-36",
+          "colorName": "",
+          "caption": "1000158153",
+          "order": 35
+        },
+        {
+          "id": "img_1797264720559_36_mpk5",
+          "url": "/api/media/media_1797264720597_7449ef05.webp",
+          "designCode": "DES-37",
+          "colorName": "",
+          "caption": "1000158152",
+          "order": 36
+        },
+        {
+          "id": "img_1797264720559_37_e6n2",
+          "url": "/api/media/media_1797264720598_b50eaa72.webp",
+          "designCode": "DES-38",
+          "colorName": "",
+          "caption": "1000158151",
+          "order": 37
+        },
+        {
+          "id": "img_1797264720559_38_ofel",
+          "url": "/api/media/media_1797264720599_6308568e.webp",
+          "designCode": "DES-39",
+          "colorName": "",
+          "caption": "1000158133",
+          "order": 38
+        },
+        {
+          "id": "img_1797264720559_39_uk2j",
+          "url": "/api/media/media_1797264720600_6733cbea.webp",
+          "designCode": "DES-40",
+          "colorName": "",
+          "caption": "1000158132",
+          "order": 39
+        },
+        {
+          "id": "img_1797264721659_40_4gsq",
+          "url": "/api/media/media_1797264721706_94ea52b4.webp",
+          "designCode": "DES-41",
+          "colorName": "",
+          "caption": "1000158131",
+          "order": 40
+        },
+        {
+          "id": "img_1797264721659_41_ju59",
+          "url": "/api/media/media_1797264721706_6916797d.webp",
+          "designCode": "DES-42",
+          "colorName": "",
+          "caption": "1000158130",
+          "order": 41
+        }
+      ],
+      "createdAt": "2026-12-14T16:14:47.444Z",
+      "updatedAt": "2026-12-14T16:22:52.279Z"
+    }
+  ],
+  "orders": [],
+  "aiBrain": {
+    "personaName": "আলপনা সেলস প্রতিনিধি (রাফি)",
+    "toneInstructions": "হোয়াটসঅ্যাপ ও মেসেঞ্জারের একজন বাস্তব বাংলাদেশি সেলস প্রতিনিধির মতো স্বাভাবিক, সংক্ষিপ্ত ও ভদ্র ভাষায় উত্তর দিন। সাধারণ প্রশ্নে ১-২ লাইনের মধ্যে সরাসরি উত্তর দিন। লিঙ্গ অনুমান করবেন না—অনিশ্চিত থাকলে \"জি\", \"আপনি\", \"বলুন\" বা \"আপনার\" ব্যবহার করুন।",
+    "salesInstructions": "ক্রেতার প্রশ্ন ও উদ্দেশ্য ভালোভাবে বুঝে সরাসরি সংক্ষিপ্ত উত্তর দিন। ছবি চাইলে সাথে সাথে get_product_images দিয়ে সব ছবি পাঠান এবং ক্রেতাকে পছন্দের ছবিগুলো বেছে পাঠিয়ে দিতে বলুন (কখনোই ডিজাইন কোড চাইবেন না)। ক্রেতা পছন্দের ছবি পাঠালে ছবিগুলো দেখে নিয়ে তাঁর নাম, পূর্ণ ঠিকানা ও ফোন নম্বর (এবং পরিমাণ না জানা থাকলে কত পিস নিবেন) নিয়ে ফুল সামারি দেখান ও স্পষ্ট সম্মতির পর create_wholesale_order কল করুন।",
+    "wholesalePolicies": "১. সর্বনিম্ন অর্ডার পরিমাণ (MOQ) পণ্যভেদে 5 থেকে ১০ পিস।\n২. ক্রেতা সরাসরি \"কনফার্ম করুন\" বা \"অর্ডার দিয়ে দিন\" বা \"পাঠিয়ে দিন\" বা \"বুকিং দিয়ে দিন\" না বলা পর্যন্ত কোনোভাবেই অর্ডার তৈরি করবেন না।\n৩. আগে সম্পূর্ণ অর্ডার সামারি (পণ্যের নাম, ডিজাইন কোড, পরিমাণ, একক দাম, ডেলিভারি চার্জ ও সর্বমোট টাকা) দেখিয়ে সম্মতি নিন।",
+    "deliveryPolicies": "ঢাকা ও ঢাকার বাহিরে ডেলিভারি চার্জ সেইম আসে । কারন আমরা ঢাকার বাহিরে। এটা নরসিংদী, বাবুরহাট, মাধবদী। এ জন্য ১০ পিছে হোম ডেলিভারি চার্জ সর্বোনিম্ন ২৫০ আসে । তাই ১০ পিছে ডেলিভারি চার্জ  ২৫০। কিন্তু কুরিয়ার অফিস থেকে গিয়ে নিয়ে আসলে ১৮০ টাকা ১০ পিছের জন্য । দুই ক্ষেত্রেই পরবর্তী প্রতি পিছের জন্য ১০ টাকা করে বাড়বে । ৫০ পিসের বেশি অর্ডারে বিশেষ কুরিয়ার ডিসকাউন্ট আলোচনা সাপেক্ষে দেওয়া যায়।",
+    "customRules": "কখনোই প্রোডাক্ট সেন্টারে না থাকা কোনো দাম, স্টক, কাপড়ের মান বা ভুয়া ছবি বানিয়ে বলবেন না। স্টকে পণ্য না থাকলে বা ক্রেতা বাকিতে নিতে চাইলে বিনয়ের সাথে request_human_takeover কল করে মালিকের কাছে হস্তান্তর করুন।",
+    "faqs": [
+      {
+        "id": "faq_1",
+        "question": "ক্যাশ অন ডেলিভারিতে কি মাল নেওয়া যাবে?",
+        "answer": "জ্বি ভাই,  সম্পূর্ণ ক্যাশ অন ডেলিভারিতে সারাদেশে পন্য পাঠানো হয়।"
+      },
+      {
+        "id": "faq_2",
+        "question": "রঙ বা কাপড়ের কোনো সমস্যা হলে কি পরিবর্তন করা যাবে?",
+        "answer": "আমাদের প্রতিটি থ্রি-পিস ১০০% কালার ও কাপড়ের গ্যারান্টিযুক্ত। কোনো ডিফেক্ট থাকলে ৭ দিনের মধ্যে পরিবর্তন করে দেওয়া হয়।"
+      },
+      {
+        "id": "faq_1797256946850",
+        "question": "রাইডারের সামনে মাল খুলে দেখতে পারবো ? দেখে যদি মাল পছন্দ না হয় ?",
+        "answer": "জি ‌ । রাইডারের সামনে প্রোডাক্ট খুলে দেখতে পারবেন । যদি পছন্দ না হয় বা কোন কারনে রিটার্ন করেন তাহলে ডেলিভারি চার্জ দিয়ে রিটার্ন করতে হবে।"
+      }
+    ],
+    "imageBatchSize": 30,
+    "autoCreateOrderAfterConfirm": true,
+    "updatedAt": "2026-12-14T14:04:17.863Z"
+  },
+  "settings": {
+    "language": "en",
+    "businessName": "আলপনা থ্রিপিছ (Alpona Three Piece)",
+    "businessPhone": "01762421414, 01882019999",
+    "businessAddress": "J.B. Diamond Tower, ২য় তলা, দোকান নং ১০৪ ও ১০৫, মাধবদী, বাবরুহাট, নরসিংদী, বাংলাদেশ",
+    "defaultDeliveryChargeInsideDhaka": 250,
+    "defaultDeliveryChargeOutsideDhaka": 250,
+    "freeDeliveryMinQty": 0,
+    "deliveryPoliciesText": "ঢাকা ও ঢাকার বাহিরে ডেলিভারি চার্জ একই (নরসিংদী, বাবরুহাট, মাধবদী থেকে প্রেরিত): ১০ পিসের মিনিমাম চার্জ ২৫০ টাকা, পরবর্তী প্রতি পিসে +১০ টাকা। ২৪–৪৮ ঘণ্টার মধ্যে সারা দেশে কুরিয়ার ও হোম ডেলিভারি।",
+    "globalMinOrderQty": 10,
+    "aiGlobalEnabled": true,
+    "autoHumanTakeoverOnUncertain": true,
+    "notifyOnNewOrder": true,
+    "notifyOnHumanTakeover": true,
+    "webhookSignatureRequired": true,
+    "updatedAt": "2026-12-14T12:10:04.645Z"
+  }
+}
